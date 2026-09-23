@@ -53,6 +53,9 @@ If codesage-orchestrator is useful to you, you can support its development throu
 | concurrent subagents | 4 | 3 | 2 |
 | pick it when | quality first | most Plus users | routine work, near a rate limit |
 
+None of these fit? [Pick the models yourself](#choose-your-own-models), for example Sol as the
+orchestrator and Luna for every subagent.
+
 The root is the biggest token consumer in any orchestrated session, since it stays in the loop and
 re-reads its context every turn. Moving the root to a cheaper model therefore saves the most. See
 [guides/token-usage.md](guides/token-usage.md).
@@ -93,6 +96,10 @@ You can also call `python3 install.py ...` directly on any OS.
 | `--yes` | no prompts; changed files are kept |
 | `--overwrite` | replace files that differ from the plan |
 | `--dry-run` | print `+ new`, `! overwrite`, `~ merge`, and `= unchanged` without writing |
+| `--orchestrator MODEL[:EFFORT]` | root model, overriding the plan |
+| `--workers MODEL[:EFFORT]` | model for scout, builder, verifier, and scholar |
+| `--critic MODEL[:EFFORT]` | model for the critic |
+| `--default-models` | forget saved model choices and use the plan's models again |
 
 What lands in the target:
 
@@ -118,6 +125,33 @@ The installer records the files it manages in `.codesage-orchestrator/manifest.j
 recorded plan when `--plan` is omitted, preserves files you edited unless `--overwrite` is passed, and
 updates the orchestration block in place. `uninstall` removes only pristine managed files and always
 preserves modified files. The manifest is removed when the installation is fully removed.
+
+## Choose your own models
+
+![Picking Sol as the orchestrator and Luna as the workers](model-picker-demo.gif)
+
+A plan is a starting point. Use these flags to override the orchestrator, the workers, or the critic:
+
+```bash
+python3 install.py models          # models Codex offers your account, with their reasoning efforts
+
+# Sol orchestrates, Luna does the work at low effort, critic stays as the plan set it
+python3 install.py --target ../my-app --plan plus --orchestrator sol --workers luna:low --yes
+python3 install.py global --plan lite --orchestrator sol --workers luna --yes
+```
+
+- `MODEL` can be a full name (`gpt-5.6-sol`) or a family (`sol`, `luna`, `astra`, `terra`). A family
+  resolves to the newest version Codex lists, and the installer prints what it resolved to.
+- Add `:EFFORT` to set reasoning effort. Without it, a changed model gets its Codex default effort, and an
+  unchanged model keeps the plan's effort. Efforts a model doesn't support are rejected.
+- The model list comes from `~/.codex/models_cache.json`. If Codex hasn't written that file yet, the
+  installer uses a built-in list.
+- Interactive setup (`./setup.sh`) asks *"Choose the orchestrator and subagent models yourself?"* after
+  you pick a plan.
+- Your choices are saved in the manifest. `update` keeps them until you pass new flags or
+  `--default-models`. `doctor` reports the install as `<plan> with custom models`.
+- Role files, `[agents] default_subagent_*`, and the skill's topology table are all generated from the
+  models you choose, so they stay in sync.
 
 ## Global setup
 

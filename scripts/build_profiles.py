@@ -174,14 +174,20 @@ def render_skill(profile: dict) -> str:
     return text
 
 
+def render_plan(plan: str, profile: dict) -> dict[Path, str]:
+    """Render one plan's files, keyed by path relative to profiles/<plan>/."""
+    files: dict[Path, str] = {Path("codex") / "config.toml": render_config(plan, profile)}
+    for role in ROLES:
+        files[Path("codex") / "agents" / f"{role}.toml"] = render_role(role, profile)
+    files[Path("agents") / "skills" / SKILL_NAME / "SKILL.md"] = render_skill(profile)
+    return files
+
+
 def render_all() -> dict[Path, str]:
     files: dict[Path, str] = {}
     for plan, profile in PROFILES.items():
-        base = Path(plan)
-        files[base / "codex" / "config.toml"] = render_config(plan, profile)
-        for role in ROLES:
-            files[base / "codex" / "agents" / f"{role}.toml"] = render_role(role, profile)
-        files[base / "agents" / "skills" / SKILL_NAME / "SKILL.md"] = render_skill(profile)
+        for rel, content in render_plan(plan, profile).items():
+            files[Path(plan) / rel] = content
     return files
 
 

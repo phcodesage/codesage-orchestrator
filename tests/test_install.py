@@ -204,5 +204,101 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), ["sage-orchestrator/SKILL.md"])
 
 
+class ModelSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.target = base / "app"
+        self.target.mkdir()
+        codex_home = base / "codex-home"
+        codex_home.mkdir()
+        levels = lambda *names: [{"effort": name} for name in names]  # noqa: E731
+        cache = {
+            "models": [
+                {"slug": "gpt-6-sol", "default_reasoning_level": "medium",
+                 "supported_reasoning_levels": levels("low", "medium", "high", "ultra")},
+                {"slug": "gpt-6-luna", "default_reasoning_level": "medium",
+                 "supported_reasoning_levels": levels("low", "medium", "max")},
+                {"slug": "gpt-5.6-sol", "default_reasoning_level": "low",
+                 "supported_reasoning_levels": levels("low", "medium")},
+                {"slug": "gpt-5.6-luna", "default_reasoning_level": "medium",
+                 "supported_reasoning_levels": levels("low", "medium", "max")},
+                {"slug": "gpt-6-astra", "default_reasoning_level": "low",
+                 "supported_reasoning_levels": levels("low", "medium")},
+                {"slug": "gpt-hidden", "visibility": "hide", "supported_reasoning_levels": levels("low")},
+            ]
+        }
+        (codex_home / "models_cache.json").write_text(json.dumps(cache))
+        self.env = dict(os.environ, CODEX_HOME=str(codex_home))
+
+    def run_ok(self, *args):
+        result = run(*args, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def model_of(self, rel):
+        text = (self.target / rel).read_text()
+        return [line for line in text.splitlines() if line.startswith("model")]
+
+    def test_family_names_resolve_to_newest_and_use_model_default_effort(self):
+        result = self.run_ok("--target", str(self.target), "--plan", "plus",
+                             "--orchestrator", "sol", "--workers", "luna:low", "--yes")
+        self.assertIn("sol -> gpt-6-sol", result.stdout)
+        self.assertEqual(self.model_of(".codex/config.toml"),
+                         ['model = "gpt-6-sol"', 'model_reasoning_effort = "medium"'])
+        self.assertEqual(self.model_of(".codex/agents/builder.toml"),
+                         ['model = "gpt-6-luna"', 'model_reasoning_effort = "low"'])
+        # Critic keeps the plan's choice when not overridden.
+        self.assertEqual(self.model_of(".codex/agents/critic.toml"),
+                         ['model = "gpt-6-astra"', 'model_reasoning_effort = "low"'])
+        config = (self.target / ".codex" / "config.toml").read_text()
+        self.assertIn('default_subagent_model = "gpt-6-luna"', config)
+        skill = (self.target / ".agents" / "skills" / "sage-orchestrator" / "SKILL.md").read_text()
+        self.assertIn("gpt-6-sol", skill)
+        manifest = json.loads((self.target / ".codesage-orchestrator" / "manifest.json").read_text())
+        self.assertEqual(manifest["models"], {"root": ["gpt-6-sol", "medium"], "workers": ["gpt-6-luna", "low"]})
+
+    def test_update_reuses_saved_models_until_reset(self):
+        self.run_ok("--target", str(self.target), "--plan", "lite", "--orchestrator", "gpt-5.6-sol", "--yes")
+        self.assertIn("Already up to date", self.run_ok("update", "--target", str(self.target), "--yes").stdout)
+        doctor = self.run_ok("doctor", "--target", str(self.target))
+        self.assertIn("lite with custom models", doctor.stdout)
+        self.run_ok("update", "--target", str(self.target), "--default-models", "--overwrite", "--yes")
+        self.assertEqual(
+            (self.target / ".codex" / "config.toml").read_bytes(),
+            (ROOT / "profiles" / "lite" / "codex" / "config.toml").read_bytes(),
+        )
+        manifest = json.loads((self.target / ".codesage-orchestrator" / "manifest.json").read_text())
+        self.assertNotIn("models", manifest)
+
+    def test_choosing_plan_models_explicitly_matches_bundled_profile(self):
+        self.run_ok("--target", str(self.target), "--plan", "plus", "--workers", "gpt-5.6-luna:medium", "--yes")
+        self.assertEqual(
+            (self.target / ".codex" / "config.toml").read_bytes(),
+            (ROOT / "profiles" / "plus" / "codex" / "config.toml").read_bytes(),
+        )
+
+    def test_rejects_unsupported_effort_and_unknown_family(self):
+        result = run("--target", str(self.target), "--orchestrator", "sol:max", "--yes", env=self.env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not support reasoning effort 'max'", result.stderr)
+        result = run("--target", str(self.target), "--workers", "nova", "--yes", env=self.env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unknown model 'nova'", result.stderr)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_models_command_lists_cache_without_hidden_models(self):
+        result = self.run_ok("models")
+        self.assertIn("gpt-6-sol", result.stdout)
+        self.assertNotIn("gpt-hidden", result.stdout)
+
+    def test_bundle_applies_model_overrides(self):
+        output = self.target / "skill.zip"
+        self.run_ok("bundle", "--plan", "lite", "--orchestrator", "sol", "--output", str(output))
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn("gpt-6-sol", archive.read("sage-orchestrator/SKILL.md").decode())
+
+
 if __name__ == "__main__":
     unittest.main()

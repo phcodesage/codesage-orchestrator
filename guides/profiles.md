@@ -49,8 +49,9 @@ model_reasoning_effort = "medium"
 service_tier = "fast"
 ```
 
-If you change the root model, the topology table in the installed `SKILL.md` becomes out of date. Update it,
-or add a plan to `PROFILES` and regenerate so the skill stays accurate.
+If you change the root model by hand, the topology table in the installed `SKILL.md` becomes out of date.
+Reinstall with `--orchestrator`, `--workers`, or `--critic` instead (see the README's "Choose your own
+models"). The installer regenerates the config, role files, and skill together.
 
 ## Concurrency
 

@@ -9,6 +9,10 @@
   python3 install.py global --plan plus --yes
   python3 install.py bundle --plan plus --output sage-orchestrator-plus.zip
   python3 install.py doctor --target ../app             # validate an install
+  python3 install.py models                             # list models you can pick
+
+  # pick the orchestrator and subagent models yourself (optionally MODEL:EFFORT)
+  python3 install.py --target ../app --orchestrator sol --workers luna:low --yes
 
 Standard library only; Python 3.8+.
 """
@@ -50,6 +54,23 @@ AGENTS_CONFIG_KEYS = (
     "default_subagent_model",
     "default_subagent_reasoning_effort",
 )
+
+MODEL_SLOTS = {
+    "root": ("orchestrator", "root agent: plans, delegates, integrates, verifies"),
+    "workers": ("workers", "subagents: scout, builder, verifier, scholar"),
+    "critic": ("critic", "subagent: independent review"),
+}
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# Used when Codex has not written ~/.codex/models_cache.json yet.
+FALLBACK_MODELS = {
+    "gpt-6-astra": (("low", "medium", "high", "xhigh", "max", "ultra"), "low"),
+    "gpt-6-sol": (("low", "medium", "high", "xhigh", "max", "ultra"), "medium"),
+    "gpt-6-luna": (("low", "medium", "high", "xhigh", "max"), "medium"),
+    "gpt-5.6-sol": (("low", "medium", "high", "xhigh", "max", "ultra"), "low"),
+    "gpt-5.6-terra": (("low", "medium", "high", "xhigh", "max", "ultra"), "medium"),
+    "gpt-5.6-luna": (("low", "medium", "high", "xhigh", "max"), "medium"),
+    "gpt-5.5": (("low", "medium", "high", "xhigh"), "medium"),
+}
 
 BANNER = r"""
    ___          _        ____
@@ -108,6 +129,170 @@ def choose_plan() -> str:
         print("Please pick one of the listed plans.")
 
 
+def choose_from(prompt: str, options: list[str], default: str) -> str:
+    while True:
+        answer = ask(f"{prompt} (default {default}): ").strip()
+        if not answer:
+            return default
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+        return answer
+
+
+def choose_models(plan: str, current: dict) -> dict:
+    """Ask for a model and effort per slot. Return only the slots that differ from the plan."""
+    catalog, source = available_models()
+    slugs = list(catalog)
+    print(f"\nModels ({source}):")
+    for i, slug in enumerate(slugs, 1):
+        efforts, _ = catalog[slug]
+        print(f"  {i}) {slug:<16} {', '.join(efforts)}")
+    print("Pick by number, full name, or short name (sol, luna, astra, ...).\n")
+    chosen = dict(current)
+    for slot, (label, blurb) in MODEL_SLOTS.items():
+        default_model, plan_effort = effective_models(plan, chosen)[slot]
+        while True:
+            try:
+                model = resolve_model(choose_from(f"{label.capitalize()} model - {blurb}", slugs, default_model), catalog)
+                efforts = catalog.get(model, (EFFORTS, None))[0]
+                fallback = default_effort(model, (default_model, plan_effort), catalog)
+                effort = choose_from(f"{label.capitalize()} reasoning effort [{', '.join(efforts)}]", list(efforts), fallback)
+                chosen[slot] = [model, check_effort(model, effort, catalog)]
+                break
+            except SetupError as exc:
+                print(f"  {exc}")
+    return {slot: pair for slot, pair in chosen.items() if tuple(pair) != tuple(effective_models(plan, {})[slot])}
+
+
+# --------------------------------------------------------------------------- models
+
+
+def build_profiles_module():
+    sys.path.insert(0, str(HERE / "scripts"))
+    try:
+        import build_profiles
+    finally:
+        sys.path.pop(0)
+    return build_profiles
+
+
+def available_models() -> tuple[dict[str, tuple[tuple[str, ...], str]], str]:
+    """Return {slug: (efforts, default_effort)} from Codex's model cache, or a built-in list."""
+    cache = codex_home() / "models_cache.json"
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        entries = data.get("models", []) if isinstance(data, dict) else data
+        models = {}
+        for entry in entries:
+            slug = entry.get("slug")
+            if not isinstance(slug, str) or entry.get("visibility") == "hide":
+                continue
+            efforts = tuple(
+                level["effort"]
+                for level in entry.get("supported_reasoning_levels", [])
+                if isinstance(level, dict) and isinstance(level.get("effort"), str)
+            ) or EFFORTS
+            default = entry.get("default_reasoning_level")
+            models[slug] = (efforts, default if default in efforts else efforts[0])
+        if models:
+            return models, f"from {cache}"
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return dict(FALLBACK_MODELS), "built-in list; run Codex once to load your account's models"
+
+
+def model_version(slug: str) -> tuple[int, ...]:
+    match = re.match(r"^[a-z]+-(\d+(?:\.\d+)*)", slug)
+    return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+
+def resolve_model(name: str, catalog: dict) -> str:
+    """Accept a full slug or a family name like 'sol'; a family resolves to its newest version."""
+    name = name.strip().lower()
+    if not name:
+        raise SetupError("model name cannot be empty")
+    if name in catalog:
+        return name
+    family = [slug for slug in catalog if slug.endswith("-" + name)]
+    if family:
+        return max(family, key=model_version)
+    if re.match(r"^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$", name):
+        print(f"Warning: {name} is not in the known model list; using it as given.", file=sys.stderr)
+        return name
+    raise SetupError(f"unknown model {name!r}. Known: {', '.join(catalog)}")
+
+
+def default_effort(model: str, current: tuple[str, str], catalog: dict) -> str:
+    """Keep the current effort when the model is unchanged; otherwise use the model's Codex default."""
+    current_model, current_effort = current
+    efforts, default = catalog.get(model, (EFFORTS, current_effort))
+    if model == current_model and current_effort in efforts:
+        return current_effort
+    return default if default in efforts else current_effort
+
+
+def check_effort(model: str, effort: str, catalog: dict) -> str:
+    effort = effort.strip().lower()
+    allowed = catalog.get(model, (EFFORTS, None))[0]
+    if effort not in allowed:
+        raise SetupError(f"{model} does not support reasoning effort {effort!r}. Choose from: {', '.join(allowed)}")
+    return effort
+
+
+def effective_models(plan: str, overrides: dict | None) -> dict[str, tuple[str, str]]:
+    profile = build_profiles_module().PROFILES[plan]
+    models = {slot: tuple(profile[slot]) for slot in MODEL_SLOTS}
+    for slot, pair in (overrides or {}).items():
+        models[slot] = tuple(pair)
+    return models
+
+
+def models_from_args(args: argparse.Namespace, plan: str, saved: dict | None) -> dict:
+    """Merge --orchestrator/--workers/--critic over saved choices. Return only non-plan slots."""
+    overrides = {} if getattr(args, "default_models", False) else {
+        slot: list(pair) for slot, pair in (saved or {}).items() if slot in MODEL_SLOTS
+    }
+    specs = {slot: getattr(args, MODEL_SLOTS[slot][0], None) for slot in MODEL_SLOTS}
+    if any(specs.values()):
+        catalog, _ = available_models()
+        plan_models = effective_models(plan, overrides)
+        for slot, spec in specs.items():
+            if not spec:
+                continue
+            name, _, effort = spec.partition(":")
+            model = resolve_model(name, catalog)
+            if model != name.strip().lower():
+                print(f"{MODEL_SLOTS[slot][0].capitalize()}: {name} -> {model}")
+            if not effort:
+                effort = default_effort(model, plan_models[slot], catalog)
+            overrides[slot] = [model, check_effort(model, effort, catalog)]
+    base = effective_models(plan, {})
+    return {slot: pair for slot, pair in overrides.items() if tuple(pair) != base[slot]}
+
+
+def describe(plan: str, overrides: dict | None) -> str:
+    if not overrides:
+        return f"{plan} - {PLANS[plan]}"
+    models = effective_models(plan, overrides)
+    root, workers, critic = (f"{m} ({e})" for m, e in (models["root"], models["workers"], models["critic"]))
+    return f"{plan} with custom models - {root} orchestrates, {workers} executes, {critic} reviews"
+
+
+def profile_files(plan: str, overrides: dict | None = None) -> dict[Path, bytes]:
+    """The plan's files keyed by path relative to profiles/<plan>/, with model overrides applied."""
+    if not overrides:
+        source = HERE / "profiles" / plan
+        if not source.is_dir():
+            raise SetupError(f"setup source is missing: {source}")
+        return {p.relative_to(source): p.read_bytes() for p in sorted(source.rglob("*")) if p.is_file()}
+    builder = build_profiles_module()
+    profile = dict(builder.PROFILES[plan])
+    for slot, pair in effective_models(plan, overrides).items():
+        profile[slot] = pair
+    profile["note"] = "Custom models chosen at install time on top of the " + plan + " plan."
+    return {rel: text.encode("utf-8") for rel, text in builder.render_plan(plan, profile).items()}
+
+
 # --------------------------------------------------------------------------- planning
 
 
@@ -141,14 +326,15 @@ def check_path_safe(target: Path, dest: Path) -> None:
         raise SetupError(f"expected a file but found something else: {dest}")
 
 
-def plan_tree(target: Path, source: Path, dest_root: Path, component: str) -> list[Change]:
-    if not source.is_dir():
-        raise SetupError(f"setup source is missing: {source}")
+def plan_tree(target: Path, files: dict[Path, bytes], prefix: Path, dest_root: Path, component: str) -> list[Change]:
+    selected = sorted(rel for rel in files if rel.parts[: len(prefix.parts)] == prefix.parts)
+    if not selected:
+        raise SetupError(f"setup source is missing: {prefix}")
     changes = []
-    for src in sorted(p for p in source.rglob("*") if p.is_file()):
-        dest = dest_root / src.relative_to(source)
+    for rel in selected:
+        dest = dest_root / rel.relative_to(prefix)
         check_path_safe(target, dest)
-        data = src.read_bytes()
+        data = files[rel]
         if not dest.exists():
             kind = "create"
         elif dest.read_bytes() == data:
@@ -187,13 +373,13 @@ def plan_agents_md(target: Path) -> list[Change]:
     return [Change("same" if data == raw else "merge", dest, data, "agents-md")]
 
 
-def build_changes(target: Path, plan: str, components: list[str]) -> list[Change]:
-    profile = HERE / "profiles" / plan
+def build_changes(target: Path, plan: str, components: list[str], models: dict | None = None) -> list[Change]:
+    files = profile_files(plan, models)
     changes: list[Change] = []
     if "codex" in components:
-        changes += plan_tree(target, profile / "codex", target / ".codex", "codex")
+        changes += plan_tree(target, files, Path("codex"), target / ".codex", "codex")
     if "skill" in components:
-        changes += plan_tree(target, profile / "agents", target / ".agents", "skill")
+        changes += plan_tree(target, files, Path("agents"), target / ".agents", "skill")
     if "agents-md" in components:
         changes += plan_agents_md(target)
     return changes
@@ -253,6 +439,7 @@ def update_project_manifest(
     replace_updates: bool,
     agents_md_created: bool,
     existed_before: dict[str, bool],
+    models: dict | None = None,
 ) -> None:
     path = manifest_path(target)
     existing = read_manifest(path)
@@ -282,6 +469,8 @@ def update_project_manifest(
         "plan": plan,
         "files": files,
     }
+    if models:
+        data["models"] = models
     if "agents-md" in components:
         data["agents_md"] = True
         data["agents_md_created"] = existing.get("agents_md_created", agents_md_created)
@@ -298,6 +487,7 @@ def update_global_manifest(
     replace_updates: bool,
     existed_before: dict[str, bool],
     config_created: bool,
+    models: dict | None = None,
 ) -> None:
     path = global_manifest_path()
     existing = read_manifest(path)
@@ -326,6 +516,8 @@ def update_global_manifest(
         "files": files,
         "config_created": existing.get("config_created", config_created),
     }
+    if models:
+        data["models"] = models
     write_manifest(path, data, codex_home())
 
 
@@ -413,6 +605,7 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
             plan = project_manifest.get("plan") or matching_plan(target) or "pro"
         else:
             plan = choose_plan() if interactive() and not args.yes else "pro"
+    models = pick_models(args, plan, project_manifest.get("models"), action)
 
     if args.only:
         components = [c.strip() for c in args.only.split(",") if c.strip()]
@@ -427,7 +620,7 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
         print("Nothing selected.")
         return 0
 
-    changes = build_changes(target, plan, components)
+    changes = build_changes(target, plan, components, models)
     original_changes = list(changes)
     existed_before = {
         str(change.dest.relative_to(target)): change.dest.exists() or change.dest.is_symlink()
@@ -436,7 +629,7 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
     }
     symbols = {"create": "+", "update": "!", "merge": "~", "same": "="}
     label = "Update" if action == "update" else "Target"
-    print(f"\n{label}: {target}\nPlan:   {plan} - {PLANS[plan]}\n")
+    print(f"\n{label}: {target}\nPlan:   {describe(plan, models)}\n")
     for change in changes:
         print(f"  {symbols[change.kind]} {change.dest.relative_to(target)}")
     print("\n  + new   ! overwrite changed file   ~ merge block into AGENTS.md   = unchanged\n")
@@ -466,6 +659,7 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
             replace_updates,
             not (target / "AGENTS.md").exists(),
             existed_before,
+            models,
         )
         print("Already up to date.")
         return 0
@@ -483,6 +677,7 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
         replace_updates,
         agents_md_created,
         existed_before,
+        models,
     )
     print(f"Done. Wrote {len(pending)} file(s).")
     print(f"Next: python3 {Path(__file__).name} doctor --target {target}")
@@ -597,30 +792,30 @@ def backup_file(path: Path) -> Path:
     return destination
 
 
-def matching_plan(target: Path) -> str | None:
+def matching_plan(target: Path, models: dict | None = None) -> str | None:
     for plan in PLANS:
-        profile = HERE / "profiles" / plan
-        pairs = [(profile / "codex", target / ".codex"), (profile / "agents", target / ".agents")]
+        try:
+            files = profile_files(plan, models)
+        except (SetupError, KeyError):
+            continue
         if all(
-            (dest / src.relative_to(base)).is_file() and (dest / src.relative_to(base)).read_bytes() == src.read_bytes()
-            for base, dest in pairs
-            for src in base.rglob("*")
-            if src.is_file()
+            (target / ("." + str(rel))).is_file() and (target / ("." + str(rel))).read_bytes() == data
+            for rel, data in files.items()
         ):
             return plan
     return None
 
 
-def build_global_changes(plan: str) -> list[Change]:
-    profile = HERE / "profiles" / plan
+def build_global_changes(plan: str, models: dict | None = None) -> list[Change]:
+    files = profile_files(plan, models)
     home = Path.home()
     codex_root = codex_home()
-    changes = plan_tree(codex_root, profile / "codex" / "agents", codex_root / "agents", "codex")
-    changes += plan_tree(home, profile / "agents", home / ".agents", "skill")
+    changes = plan_tree(codex_root, files, Path("codex") / "agents", codex_root / "agents", "codex")
+    changes += plan_tree(home, files, Path("agents"), home / ".agents", "skill")
 
     config_path = codex_root / "config.toml"
     check_path_safe(codex_root, config_path)
-    profile_config = (profile / "codex" / "config.toml").read_text(encoding="utf-8")
+    profile_config = files[Path("codex") / "config.toml"].decode("utf-8")
     if config_path.exists():
         try:
             existing_config = config_path.read_text(encoding="utf-8")
@@ -646,12 +841,13 @@ def run_global_install(args: argparse.Namespace, action: str = "global") -> int:
             plan = existing_manifest.get("plan") or "pro"
         else:
             plan = choose_plan() if interactive() and not args.yes else "pro"
+    models = pick_models(args, plan, existing_manifest.get("models"), action)
 
-    changes = build_global_changes(plan)
+    changes = build_global_changes(plan, models)
     original_changes = list(changes)
     existed_before = {str(change.dest): change.dest.exists() or change.dest.is_symlink() for change in original_changes}
     config_created = not (codex_home() / "config.toml").exists()
-    print(f"\nGlobal setup\nPlan:   {plan} - {PLANS[plan]}\n")
+    print(f"\nGlobal setup\nPlan:   {describe(plan, models)}\n")
     symbols = {"create": "+", "update": "!", "same": "=", "config": "~"}
     for change in changes:
         symbol = "~" if change.component == "config" and change.kind == "update" else symbols[change.kind]
@@ -673,7 +869,7 @@ def run_global_install(args: argparse.Namespace, action: str = "global") -> int:
 
     pending = [c for c in changes if c.kind != "same"]
     if not pending:
-        update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created)
+        update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created, models)
         print("Already up to date.")
         return 0
     if interactive() and not args.yes and not confirm(f"Write {len(pending)} global file(s)?", True):
@@ -685,7 +881,7 @@ def run_global_install(args: argparse.Namespace, action: str = "global") -> int:
         backup = backup_file(config_change.dest)
         print(f"Backed up existing config to {backup}")
     apply(pending)
-    update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created)
+    update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created, models)
     print(f"Done. Wrote {len(pending)} global file(s).")
     print("Launch Codex from a project and invoke $sage-orchestrator when needed.")
     return 0
@@ -816,6 +1012,8 @@ def run_project_uninstall(args: argparse.Namespace) -> int:
                 "plan": manifest.get("plan", "pro"),
                 "files": remaining,
             }
+            if manifest.get("models"):
+                updated["models"] = manifest["models"]
             if remaining_agents:
                 updated["agents_md"] = True
                 updated["agents_md_created"] = manifest.get("agents_md_created", False)
@@ -930,11 +1128,10 @@ def run_global_uninstall(args: argparse.Namespace) -> int:
             remaining[str(removal.path)] = manifest.get("files", {}).get(str(removal.path), {})
     if manifest:
         if remaining:
-            write_manifest(
-                manifest_file,
-                {"version": 1, "scope": "global", "plan": manifest.get("plan", "pro"), "files": remaining},
-                codex_home(),
-            )
+            updated = {"version": 1, "scope": "global", "plan": manifest.get("plan", "pro"), "files": remaining}
+            if manifest.get("models"):
+                updated["models"] = manifest["models"]
+            write_manifest(manifest_file, updated, codex_home())
         elif manifest_file.exists():
             check_path_safe(codex_home(), manifest_file)
             manifest_file.unlink()
@@ -945,7 +1142,9 @@ def run_global_uninstall(args: argparse.Namespace) -> int:
 
 def run_bundle(args: argparse.Namespace) -> int:
     plan = args.plan or "pro"
-    source = HERE / "profiles" / plan / "agents" / "skills" / "sage-orchestrator"
+    models = models_from_args(args, plan, None)
+    skill_prefix = Path("agents") / "skills" / "sage-orchestrator"
+    source = HERE / "profiles" / plan / skill_prefix
     output = Path(args.output or f"sage-orchestrator-{plan}.zip").expanduser()
     if output.exists() or output.is_symlink():
         if output.is_symlink():
@@ -955,17 +1154,21 @@ def run_bundle(args: argparse.Namespace) -> int:
         if not args.overwrite:
             raise SetupError(f"bundle already exists: {output}; pass --overwrite to replace it")
     if args.dry_run:
-        print(f"Would create {output} containing {source.relative_to(HERE)}/")
+        print(f"Would create {output} containing {source.relative_to(HERE)}/ ({describe(plan, models)})")
         return 0
-    if not source.is_dir():
+    files = {
+        rel.relative_to(skill_prefix): data
+        for rel, data in profile_files(plan, models).items()
+        if rel.parts[: len(skill_prefix.parts)] == skill_prefix.parts
+    }
+    if not files:
         raise SetupError(f"skill source is missing: {source}")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         output.unlink()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for file in sorted(source.rglob("*")):
-            if file.is_file():
-                archive.write(file, (Path("sage-orchestrator") / file.relative_to(source)).as_posix())
+        for rel in sorted(files):
+            archive.writestr((Path("sage-orchestrator") / rel).as_posix(), files[rel])
     print(f"Created {output} with the sage-orchestrator skill.")
     return 0
 
@@ -1036,8 +1239,14 @@ def run_doctor(argv: list[str]) -> int:
     else:
         warn("AGENTS.md has no orchestration block")
 
-    plan = matching_plan(target)
+    try:
+        custom = read_manifest(manifest_path(target)).get("models")
+    except SetupError:
+        custom = None
+    plan = matching_plan(target, custom) if custom else None
     if plan:
+        ok(f"installed files match {describe(plan, custom)}")
+    elif (plan := matching_plan(target)):
         ok(f"installed files match the '{plan}' profile exactly")
     elif config_path.is_file():
         warn("installed files differ from every bundled profile (customized, or from an older release)")
@@ -1065,6 +1274,46 @@ def run_doctor(argv: list[str]) -> int:
 # --------------------------------------------------------------------------- main
 
 
+def add_model_options(parser: argparse.ArgumentParser, persistent: bool = True) -> None:
+    group = parser.add_argument_group(
+        "models",
+        "Override the plan's models. MODEL is a full name (gpt-6-sol) or a family (sol, luna, astra), "
+        "which picks the newest version; add :EFFORT to set reasoning effort. See: install.py models",
+    )
+    for slot, (flag, blurb) in MODEL_SLOTS.items():
+        group.add_argument(f"--{flag}", metavar="MODEL[:EFFORT]", help=blurb)
+    if persistent:
+        group.add_argument(
+            "--default-models",
+            action="store_true",
+            help="drop model choices saved by an earlier install and use the plan's models",
+        )
+
+
+def pick_models(args: argparse.Namespace, plan: str, saved: dict | None, action: str) -> dict:
+    models = models_from_args(args, plan, saved)
+    flags_given = any(getattr(args, flag, None) for flag, _ in MODEL_SLOTS.values())
+    if interactive() and not args.yes and not flags_given and action != "update":
+        if confirm("Choose the orchestrator and subagent models yourself?", False):
+            models = choose_models(plan, models)
+    return models
+
+
+def run_models(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="install.py models", description="List models you can assign to each slot.")
+    parser.parse_args(argv)
+    catalog, source = available_models()
+    print(f"Models ({source}):\n")
+    for slug, (efforts, default) in catalog.items():
+        print(f"  {slug:<16} default {default:<7} efforts: {', '.join(efforts)}")
+    print("\nPlan defaults (orchestrator / workers / critic):\n")
+    for plan in PLANS:
+        models = effective_models(plan, {})
+        print(f"  {plan:<5} " + "  /  ".join(f"{m}:{e}" for m, e in models.values()))
+    print("\nExample: python3 install.py --target ../app --plan plus --orchestrator sol --workers luna:low --yes")
+    return 0
+
+
 def add_project_options(parser: argparse.ArgumentParser, include_only: bool = True) -> None:
     parser.add_argument("--target", help="existing project directory")
     parser.add_argument("--plan", choices=list(PLANS), help="profile to install (default: pro)")
@@ -1073,12 +1322,15 @@ def add_project_options(parser: argparse.ArgumentParser, include_only: bool = Tr
     parser.add_argument("--yes", "-y", action="store_true", help="no prompts; never overwrites changed files")
     parser.add_argument("--overwrite", action="store_true", help="replace existing files that differ")
     parser.add_argument("--dry-run", action="store_true", help="show the changes without writing")
+    add_model_options(parser)
 
 
 def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["doctor"]:
             return run_doctor(argv[1:])
+        if argv[:1] == ["models"]:
+            return run_models(argv[1:])
         if argv[:1] == ["global"]:
             parser = argparse.ArgumentParser(
                 prog="install.py global",
@@ -1088,6 +1340,7 @@ def main(argv: list[str]) -> int:
             parser.add_argument("--yes", "-y", action="store_true", help="no prompts")
             parser.add_argument("--overwrite", action="store_true", help="replace changed role and skill files")
             parser.add_argument("--dry-run", action="store_true", help="show the changes without writing")
+            add_model_options(parser)
             return run_global_install(parser.parse_args(argv[1:]))
         if argv[:1] == ["update"]:
             parser = argparse.ArgumentParser(prog="install.py update", description="Update a project or global installation safely.")
@@ -1113,6 +1366,7 @@ def main(argv: list[str]) -> int:
             parser.add_argument("--output", help="output ZIP path (default: sage-orchestrator-<plan>.zip)")
             parser.add_argument("--overwrite", action="store_true", help="replace an existing ZIP")
             parser.add_argument("--dry-run", action="store_true", help="show what would be bundled")
+            add_model_options(parser, persistent=False)
             return run_bundle(parser.parse_args(argv[1:]))
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         add_project_options(parser)
