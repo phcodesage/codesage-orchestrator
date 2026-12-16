@@ -9,10 +9,14 @@
   python3 install.py global --plan plus --yes
   python3 install.py bundle --plan plus --output sage-orchestrator-plus.zip
   python3 install.py doctor --target ../app             # validate an install
+  python3 install.py doctor --target ../app --fix       # repair it from the recorded plan
   python3 install.py models                             # list models you can pick
 
   # pick the orchestrator and subagent models yourself (optionally MODEL:EFFORT)
   python3 install.py --target ../app --orchestrator sol --workers luna:low --yes
+
+  # add your own subagent role (see guides/custom-roles.md)
+  python3 install.py update --target ../app --role roles/docs.md --yes
 
 Standard library only; Python 3.8+.
 """
@@ -270,17 +274,114 @@ def models_from_args(args: argparse.Namespace, plan: str, saved: dict | None) ->
     return {slot: pair for slot, pair in overrides.items() if tuple(pair) != base[slot]}
 
 
-def describe(plan: str, overrides: dict | None) -> str:
+def describe(plan: str, overrides: dict | None, roles: dict | None = None) -> str:
     if not overrides:
-        return f"{plan} - {PLANS[plan]}"
+        text = f"{plan} - {PLANS[plan]}"
+    else:
+        models = effective_models(plan, overrides)
+        root, workers, critic = (f"{m} ({e})" for m, e in (models["root"], models["workers"], models["critic"]))
+        text = f"{plan} with custom models - {root} orchestrates, {workers} executes, {critic} reviews"
+    if roles:
+        text += f"; custom roles: {', '.join(sorted(roles))}"
+    return text
+
+
+# --------------------------------------------------------------------------- custom roles
+
+ROLE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+ROLE_KEYS = ("name", "description", "sandbox", "model", "blurb", "use")
+
+
+def parse_role_file(path: Path) -> tuple[str, dict]:
+    """Read a custom role: front matter (key: value lines between --- fences), then the prompt.
+
+    Returns (name, spec) where spec["model"] is "workers", "critic", or [model, effort].
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SetupError(f"cannot read role file {path}: {exc}") from None
+    text = text.replace("\r\n", "\n")
+    meta: dict[str, str] = {}
+    body = text
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        if end == -1:
+            raise SetupError(f"{path}: front matter has no closing ---")
+        for number, line in enumerate(text[4:end].splitlines(), 2):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            key, sep, value = line.partition(":")
+            key = key.strip().lower()
+            if not sep or key not in ROLE_KEYS:
+                raise SetupError(f"{path}:{number}: expected one of {', '.join(ROLE_KEYS)} as 'key: value'")
+            meta[key] = value.strip().strip("\"'")
+        body = text[end + 4 :].split("\n", 1)[1] if "\n" in text[end + 4 :] else ""
+    name = (meta.get("name") or path.stem).strip().lower()
+    if not ROLE_NAME.match(name):
+        raise SetupError(f"{path}: role name {name!r} must be lowercase letters, digits, - or _, starting with a letter")
+    if name in ROLES or name == "root":
+        raise SetupError(f"{path}: {name!r} is a built-in role; pick another name")
+    description = meta.get("description", "")
+    if not description:
+        raise SetupError(f"{path}: 'description' is required; Codex shows it when choosing a role")
+    sandbox = meta.get("sandbox", "read-only")
+    if sandbox not in ("read-only", "workspace-write"):
+        raise SetupError(f"{path}: sandbox must be read-only or workspace-write, not {sandbox!r}")
+    instructions = body.strip("\n")
+    if not instructions.strip():
+        raise SetupError(f"{path}: the role prompt (text after the front matter) is empty")
+    if '"""' in instructions:
+        raise SetupError(f'{path}: the role prompt must not contain """')
+    model_spec = meta.get("model", "workers").strip().lower()
+    if model_spec in ("workers", "critic"):
+        model: str | list = model_spec
+    else:
+        catalog, _ = available_models()
+        model_name, _, effort = model_spec.partition(":")
+        resolved = resolve_model(model_name, catalog)
+        effort = effort or catalog.get(resolved, (EFFORTS, "medium"))[1]
+        model = [resolved, check_effort(resolved, effort, catalog)]
+    spec = {
+        "description": description,
+        "sandbox": sandbox,
+        "model": model,
+        "blurb": meta.get("blurb") or "custom role",
+        "use": meta.get("use") or description.rstrip("."),
+        "instructions": instructions + "\n",
+    }
+    return name, spec
+
+
+def roles_from_args(args: argparse.Namespace, saved: dict | None) -> dict:
+    """Saved custom roles, plus --role files (added or replaced), minus --drop-role names."""
+    roles = {name: spec for name, spec in (saved or {}).items() if isinstance(spec, dict)}
+    for raw in getattr(args, "role", None) or []:
+        name, spec = parse_role_file(Path(raw).expanduser())
+        print(f"Custom role {name}: {'replacing saved definition' if name in roles else 'added'}")
+        roles[name] = spec
+    for name in getattr(args, "drop_role", None) or []:
+        name = name.strip().lower()
+        if roles.pop(name, None) is None:
+            raise SetupError(f"no custom role named {name!r} to drop. Saved: {', '.join(roles) or 'none'}")
+        print(f"Custom role {name}: dropped")
+    return roles
+
+
+def resolved_roles(plan: str, overrides: dict | None, roles: dict | None) -> dict:
+    """Custom roles with model slot references replaced by concrete (model, effort) pairs."""
     models = effective_models(plan, overrides)
-    root, workers, critic = (f"{m} ({e})" for m, e in (models["root"], models["workers"], models["critic"]))
-    return f"{plan} with custom models - {root} orchestrates, {workers} executes, {critic} reviews"
+    resolved = {}
+    for name, spec in (roles or {}).items():
+        model = spec["model"]
+        pair = models[model] if model in ("workers", "critic") else tuple(model)
+        resolved[name] = {**spec, "model": pair}
+    return resolved
 
 
-def profile_files(plan: str, overrides: dict | None = None) -> dict[Path, bytes]:
-    """The plan's files keyed by path relative to profiles/<plan>/, with model overrides applied."""
-    if not overrides:
+def profile_files(plan: str, overrides: dict | None = None, roles: dict | None = None) -> dict[Path, bytes]:
+    """The plan's files keyed by path relative to profiles/<plan>/, with model overrides and custom roles applied."""
+    if not overrides and not roles:
         source = HERE / "profiles" / plan
         if not source.is_dir():
             raise SetupError(f"setup source is missing: {source}")
@@ -289,8 +390,14 @@ def profile_files(plan: str, overrides: dict | None = None) -> dict[Path, bytes]
     profile = dict(builder.PROFILES[plan])
     for slot, pair in effective_models(plan, overrides).items():
         profile[slot] = pair
-    profile["note"] = "Custom models chosen at install time on top of the " + plan + " plan."
-    return {rel: text.encode("utf-8") for rel, text in builder.render_plan(plan, profile).items()}
+    if overrides:
+        profile["note"] = "Custom models chosen at install time on top of the " + plan + " plan."
+    profile["custom_roles"] = resolved_roles(plan, overrides, roles)
+    try:
+        rendered = builder.render_plan(plan, profile)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from None
+    return {rel: text.encode("utf-8") for rel, text in rendered.items()}
 
 
 # --------------------------------------------------------------------------- planning
@@ -373,8 +480,10 @@ def plan_agents_md(target: Path) -> list[Change]:
     return [Change("same" if data == raw else "merge", dest, data, "agents-md")]
 
 
-def build_changes(target: Path, plan: str, components: list[str], models: dict | None = None) -> list[Change]:
-    files = profile_files(plan, models)
+def build_changes(
+    target: Path, plan: str, components: list[str], models: dict | None = None, roles: dict | None = None
+) -> list[Change]:
+    files = profile_files(plan, models, roles)
     changes: list[Change] = []
     if "codex" in components:
         changes += plan_tree(target, files, Path("codex"), target / ".codex", "codex")
@@ -440,17 +549,23 @@ def update_project_manifest(
     agents_md_created: bool,
     existed_before: dict[str, bool],
     models: dict | None = None,
+    roles: dict | None = None,
+    removed: list[str] | None = None,
+    refreshed: set[str] | None = None,
 ) -> None:
     path = manifest_path(target)
     existing = read_manifest(path)
     files = dict(existing.get("files", {}))
+    pristine = lambda key: key in (refreshed or ())  # noqa: E731
+    for key in removed or []:
+        files.pop(key, None)
     if "agents-md" in components:
         files.pop("AGENTS.md", None)
     for change in original_changes:
         if change.component not in components or change.component == "agents-md":
             continue
-        if change.kind in ("create", "same") or (change.kind == "update" and replace_updates):
-            relative = str(change.dest.relative_to(target))
+        relative = str(change.dest.relative_to(target))
+        if change.kind in ("create", "same") or (change.kind == "update" and (replace_updates or pristine(relative))):
             previous = files.get(relative, {})
             if not isinstance(previous, dict):
                 previous = {}
@@ -471,6 +586,8 @@ def update_project_manifest(
     }
     if models:
         data["models"] = models
+    if roles:
+        data["roles"] = roles
     if "agents-md" in components:
         data["agents_md"] = True
         data["agents_md_created"] = existing.get("agents_md_created", agents_md_created)
@@ -488,13 +605,22 @@ def update_global_manifest(
     existed_before: dict[str, bool],
     config_created: bool,
     models: dict | None = None,
+    roles: dict | None = None,
+    removed: list[str] | None = None,
+    refreshed: set[str] | None = None,
 ) -> None:
     path = global_manifest_path()
     existing = read_manifest(path)
     files = dict(existing.get("files", {}))
+    for key in removed or []:
+        files.pop(key, None)
     for change in original_changes:
-        if change.component == "config" or change.kind in ("create", "same") or (change.kind == "update" and replace_updates):
-            absolute = str(change.dest)
+        absolute = str(change.dest)
+        if (
+            change.component == "config"
+            or change.kind in ("create", "same")
+            or (change.kind == "update" and (replace_updates or absolute in (refreshed or ())))
+        ):
             previous = files.get(absolute, {})
             if not isinstance(previous, dict):
                 previous = {}
@@ -518,6 +644,8 @@ def update_global_manifest(
     }
     if models:
         data["models"] = models
+    if roles:
+        data["roles"] = roles
     write_manifest(path, data, codex_home())
 
 
@@ -574,6 +702,46 @@ def hash_matches(path: Path, expected_hash: str | None) -> bool:
         return False
 
 
+def split_updates(changes: list[Change], manifest: dict, key_of) -> tuple[list[Change], list[Change]]:
+    """Split changed files into (pristine, edited). Pristine ones still match the hash the installer
+    recorded, so refreshing them loses nothing; edited ones need --overwrite."""
+    recorded = manifest.get("files") or {}
+    pristine, edited = [], []
+    for change in changes:
+        if change.kind != "update":
+            continue
+        metadata = recorded.get(key_of(change))
+        if isinstance(metadata, dict) and hash_matches(change.dest, metadata.get("sha256")):
+            pristine.append(change)
+        else:
+            edited.append(change)
+    return pristine, edited
+
+
+def stale_removals(manifest: dict, produced: set[str], components: list[str], to_path) -> list[Removal]:
+    """Pristine managed files that the new install no longer produces (for example a dropped custom role)."""
+    removals = []
+    for key, metadata in (manifest.get("files") or {}).items():
+        if not isinstance(key, str) or not isinstance(metadata, dict) or key in produced:
+            continue
+        if metadata.get("component") not in components or metadata.get("remove_if_pristine", True) is False:
+            continue
+        path = to_path(key)
+        if path is not None and hash_matches(path, metadata.get("sha256")):
+            removals.append(Removal(path, metadata.get("sha256"), key))
+    return removals
+
+
+def apply_removals(removals: list[Removal], stop_for) -> list[str]:
+    removed = []
+    for removal in removals:
+        if hash_matches(removal.path, removal.expected_hash):
+            removal.path.unlink()
+            remove_empty_parents(removal.path, stop_for(removal.path))
+            removed.append(removal.label)
+    return removed
+
+
 # --------------------------------------------------------------------------- install
 
 
@@ -594,6 +762,8 @@ def resolve_target(raw: str | None) -> Path:
 
 
 def run_project_install(args: argparse.Namespace, action: str = "install") -> int:
+    """action: install, update, or fix (doctor --fix; behaves like a quiet update)."""
+    reuse = action in ("update", "fix")
     if interactive() and not args.yes:
         print(BANNER)
     target = resolve_target(args.target)
@@ -601,13 +771,14 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
     plan = args.plan
     project_manifest = read_manifest(manifest_path(target))
     if plan is None:
-        if action == "update":
+        if reuse:
             plan = project_manifest.get("plan") or matching_plan(target) or "pro"
         else:
             plan = choose_plan() if interactive() and not args.yes else "pro"
     models = pick_models(args, plan, project_manifest.get("models"), action)
+    roles = roles_from_args(args, project_manifest.get("roles"))
 
-    if args.only:
+    if getattr(args, "only", None):
         components = [c.strip() for c in args.only.split(",") if c.strip()]
         unknown = [c for c in components if c not in COMPONENTS]
         if unknown:
@@ -620,21 +791,27 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
         print("Nothing selected.")
         return 0
 
-    changes = build_changes(target, plan, components, models)
+    changes = build_changes(target, plan, components, models, roles)
     original_changes = list(changes)
     existed_before = {
         str(change.dest.relative_to(target)): change.dest.exists() or change.dest.is_symlink()
         for change in original_changes
         if change.component != "agents-md"
     }
+    produced = {str(change.dest.relative_to(target)) for change in original_changes}
+    removals = stale_removals(project_manifest, produced, components, lambda key: target / key)
     symbols = {"create": "+", "update": "!", "merge": "~", "same": "="}
-    label = "Update" if action == "update" else "Target"
-    print(f"\n{label}: {target}\nPlan:   {describe(plan, models)}\n")
+    label = {"update": "Update", "fix": "Fix"}.get(action, "Target")
+    print(f"\n{label}: {target}\nPlan:   {describe(plan, models, roles)}\n")
     for change in changes:
         print(f"  {symbols[change.kind]} {change.dest.relative_to(target)}")
-    print("\n  + new   ! overwrite changed file   ~ merge block into AGENTS.md   = unchanged\n")
+    for removal in removals:
+        print(f"  - {removal.label}")
+    print("\n  + new   ! overwrite changed file   ~ merge block into AGENTS.md   - remove   = unchanged\n")
 
-    updates = [c for c in changes if c.kind == "update"]
+    refresh, updates = split_updates(changes, project_manifest, lambda c: str(c.dest.relative_to(target)))
+    if refresh:
+        print(f"{len(refresh)} file(s) marked '!' are unedited installer output and will be refreshed.")
     if args.dry_run:
         print("Dry run: nothing was written.")
         return 0
@@ -642,46 +819,35 @@ def run_project_install(args: argparse.Namespace, action: str = "install") -> in
     replace_updates = bool(args.overwrite)
     if updates and not args.overwrite:
         if interactive() and not args.yes:
-            replace_updates = confirm(f"Overwrite the {len(updates)} changed file(s) marked '!'?", False)
+            replace_updates = confirm(f"Overwrite the {len(updates)} file(s) you edited?", False)
         else:
             replace_updates = False
         if not replace_updates:
             print(f"Keeping {len(updates)} existing file(s). Re-run with --overwrite to replace them.")
-            changes = [c for c in changes if c.kind != "update"]
+            changes = [c for c in changes if c not in updates]
 
     pending = [c for c in changes if c.kind != "same"]
-    if not pending:
+    manifest_args = (target, plan, original_changes, components, replace_updates)
+    if not pending and not removals:
         update_project_manifest(
-            target,
-            plan,
-            original_changes,
-            components,
-            replace_updates,
-            not (target / "AGENTS.md").exists(),
-            existed_before,
-            models,
+            *manifest_args, not (target / "AGENTS.md").exists(), existed_before, models, roles
         )
         print("Already up to date.")
         return 0
-    if interactive() and not args.yes and not confirm(f"Write {len(pending)} file(s)?", True):
+    count = len(pending) + len(removals)
+    if interactive() and not args.yes and not confirm(f"Write {count} change(s)?", True):
         print("Cancelled. Nothing was written.")
         return 1
 
     agents_md_created = not (target / "AGENTS.md").exists()
     apply(pending)
-    update_project_manifest(
-        target,
-        plan,
-        original_changes,
-        components,
-        replace_updates,
-        agents_md_created,
-        existed_before,
-        models,
-    )
-    print(f"Done. Wrote {len(pending)} file(s).")
-    print(f"Next: python3 {Path(__file__).name} doctor --target {target}")
-    print("Then trust the project in Codex and start it from the target directory.")
+    removed = apply_removals(removals, lambda path: target)
+    refreshed = {str(c.dest.relative_to(target)) for c in refresh}
+    update_project_manifest(*manifest_args, agents_md_created, existed_before, models, roles, removed, refreshed)
+    print(f"Done. Wrote {len(pending)} file(s)" + (f", removed {len(removed)}." if removed else "."))
+    if action != "fix":
+        print(f"Next: python3 {Path(__file__).name} doctor --target {target}")
+        print("Then trust the project in Codex and start it from the target directory.")
     return 0
 
 
@@ -792,10 +958,10 @@ def backup_file(path: Path) -> Path:
     return destination
 
 
-def matching_plan(target: Path, models: dict | None = None) -> str | None:
+def matching_plan(target: Path, models: dict | None = None, roles: dict | None = None) -> str | None:
     for plan in PLANS:
         try:
-            files = profile_files(plan, models)
+            files = profile_files(plan, models, roles)
         except (SetupError, KeyError):
             continue
         if all(
@@ -806,8 +972,8 @@ def matching_plan(target: Path, models: dict | None = None) -> str | None:
     return None
 
 
-def build_global_changes(plan: str, models: dict | None = None) -> list[Change]:
-    files = profile_files(plan, models)
+def build_global_changes(plan: str, models: dict | None = None, roles: dict | None = None) -> list[Change]:
+    files = profile_files(plan, models, roles)
     home = Path.home()
     codex_root = codex_home()
     changes = plan_tree(codex_root, files, Path("codex") / "agents", codex_root / "agents", "codex")
@@ -842,37 +1008,46 @@ def run_global_install(args: argparse.Namespace, action: str = "global") -> int:
         else:
             plan = choose_plan() if interactive() and not args.yes else "pro"
     models = pick_models(args, plan, existing_manifest.get("models"), action)
+    roles = roles_from_args(args, existing_manifest.get("roles"))
 
-    changes = build_global_changes(plan, models)
+    changes = build_global_changes(plan, models, roles)
     original_changes = list(changes)
     existed_before = {str(change.dest): change.dest.exists() or change.dest.is_symlink() for change in original_changes}
     config_created = not (codex_home() / "config.toml").exists()
-    print(f"\nGlobal setup\nPlan:   {describe(plan, models)}\n")
+    produced = {str(change.dest) for change in original_changes}
+    removals = stale_removals(
+        existing_manifest, produced, ["codex", "skill"], lambda key: Path(key) if safe_global_file(Path(key)) else None
+    )
+    print(f"\nGlobal setup\nPlan:   {describe(plan, models, roles)}\n")
     symbols = {"create": "+", "update": "!", "same": "=", "config": "~"}
     for change in changes:
         symbol = "~" if change.component == "config" and change.kind == "update" else symbols[change.kind]
         print(f"  {symbol} {change.dest}")
-    print("\n  + new   ! overwrite changed role/skill file   ~ merge global config   = unchanged\n")
+    for removal in removals:
+        print(f"  - {removal.label}")
+    print("\n  + new   ! overwrite changed role/skill file   ~ merge global config   - remove   = unchanged\n")
 
     if args.dry_run:
         print("Dry run: nothing was written.")
         return 0
 
-    updates = [c for c in changes if c.kind == "update" and c.component != "config"]
+    refresh, updates = split_updates(
+        [c for c in changes if c.component != "config"], existing_manifest, lambda c: str(c.dest)
+    )
     replace_updates = bool(args.overwrite)
     if updates and not args.overwrite:
         if interactive() and not args.yes:
-            replace_updates = confirm(f"Overwrite the {len(updates)} changed role/skill file(s) marked '!'?", False)
+            replace_updates = confirm(f"Overwrite the {len(updates)} role/skill file(s) you edited?", False)
         if not replace_updates:
             print(f"Keeping {len(updates)} existing role/skill file(s). Re-run with --overwrite to replace them.")
-            changes = [c for c in changes if c.kind != "update" or c.component == "config"]
+            changes = [c for c in changes if c not in updates]
 
     pending = [c for c in changes if c.kind != "same"]
-    if not pending:
-        update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created, models)
+    if not pending and not removals:
+        update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created, models, roles)
         print("Already up to date.")
         return 0
-    if interactive() and not args.yes and not confirm(f"Write {len(pending)} global file(s)?", True):
+    if interactive() and not args.yes and not confirm(f"Write {len(pending) + len(removals)} global change(s)?", True):
         print("Cancelled. Nothing was written.")
         return 1
 
@@ -881,8 +1056,12 @@ def run_global_install(args: argparse.Namespace, action: str = "global") -> int:
         backup = backup_file(config_change.dest)
         print(f"Backed up existing config to {backup}")
     apply(pending)
-    update_global_manifest(plan, original_changes, replace_updates, existed_before, config_created, models)
-    print(f"Done. Wrote {len(pending)} global file(s).")
+    removed = apply_removals(removals, global_stop)
+    refreshed = {str(c.dest) for c in refresh}
+    update_global_manifest(
+        plan, original_changes, replace_updates, existed_before, config_created, models, roles, removed, refreshed
+    )
+    print(f"Done. Wrote {len(pending)} global file(s)" + (f", removed {len(removed)}." if removed else "."))
     print("Launch Codex from a project and invoke $sage-orchestrator when needed.")
     return 0
 
@@ -1012,8 +1191,9 @@ def run_project_uninstall(args: argparse.Namespace) -> int:
                 "plan": manifest.get("plan", "pro"),
                 "files": remaining,
             }
-            if manifest.get("models"):
-                updated["models"] = manifest["models"]
+            for key in ("models", "roles"):
+                if manifest.get(key):
+                    updated[key] = manifest[key]
             if remaining_agents:
                 updated["agents_md"] = True
                 updated["agents_md_created"] = manifest.get("agents_md_created", False)
@@ -1025,6 +1205,15 @@ def run_project_uninstall(args: argparse.Namespace) -> int:
 
     print(f"Removed {removed + int(block_removed)} codesage-orchestrator item(s).")
     return 0
+
+
+def global_stop(path: Path) -> Path:
+    """The directory where empty-parent cleanup stops for a global file."""
+    try:
+        path.relative_to(Path.home() / ".agents")
+    except ValueError:
+        return codex_home()
+    return Path.home()
 
 
 def safe_global_file(path: Path) -> bool:
@@ -1115,22 +1304,16 @@ def run_global_uninstall(args: argparse.Namespace) -> int:
     for removal in removals:
         if hash_matches(removal.path, removal.expected_hash):
             removal.path.unlink()
-            stop = codex_home()
-            try:
-                removal.path.relative_to(Path.home() / ".agents")
-            except ValueError:
-                pass
-            else:
-                stop = Path.home()
-            remove_empty_parents(removal.path, stop)
+            remove_empty_parents(removal.path, global_stop(removal.path))
             removed += 1
         else:
             remaining[str(removal.path)] = manifest.get("files", {}).get(str(removal.path), {})
     if manifest:
         if remaining:
             updated = {"version": 1, "scope": "global", "plan": manifest.get("plan", "pro"), "files": remaining}
-            if manifest.get("models"):
-                updated["models"] = manifest["models"]
+            for key in ("models", "roles"):
+                if manifest.get(key):
+                    updated[key] = manifest[key]
             write_manifest(manifest_file, updated, codex_home())
         elif manifest_file.exists():
             check_path_safe(codex_home(), manifest_file)
@@ -1143,6 +1326,7 @@ def run_global_uninstall(args: argparse.Namespace) -> int:
 def run_bundle(args: argparse.Namespace) -> int:
     plan = args.plan or "pro"
     models = models_from_args(args, plan, None)
+    roles = roles_from_args(args, None)
     skill_prefix = Path("agents") / "skills" / "sage-orchestrator"
     source = HERE / "profiles" / plan / skill_prefix
     output = Path(args.output or f"sage-orchestrator-{plan}.zip").expanduser()
@@ -1154,11 +1338,11 @@ def run_bundle(args: argparse.Namespace) -> int:
         if not args.overwrite:
             raise SetupError(f"bundle already exists: {output}; pass --overwrite to replace it")
     if args.dry_run:
-        print(f"Would create {output} containing {source.relative_to(HERE)}/ ({describe(plan, models)})")
+        print(f"Would create {output} containing {source.relative_to(HERE)}/ ({describe(plan, models, roles)})")
         return 0
     files = {
         rel.relative_to(skill_prefix): data
-        for rel, data in profile_files(plan, models).items()
+        for rel, data in profile_files(plan, models, roles).items()
         if rel.parts[: len(skill_prefix.parts)] == skill_prefix.parts
     }
     if not files:
@@ -1173,12 +1357,8 @@ def run_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_doctor(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="install.py doctor", description="Validate an installed project.")
-    parser.add_argument("--target", default=".", help="project directory (default: current directory)")
-    args = parser.parse_args(argv)
-    target = Path(args.target).expanduser().resolve()
-
+def doctor_checks(target: Path) -> list[tuple[str, str]]:
+    """Return (status, message) pairs; status is ok, warn, or FAIL."""
     results: list[tuple[str, str]] = []
     ok = lambda msg: results.append(("ok", msg))  # noqa: E731
     warn = lambda msg: results.append(("warn", msg))  # noqa: E731
@@ -1186,6 +1366,14 @@ def run_doctor(argv: list[str]) -> int:
     have_toml = load_toml(HERE / "profiles" / "pro" / "codex" / "config.toml") is not None
     if not have_toml:
         warn("Python 3.11+ is needed to parse TOML; only file presence was checked")
+
+    try:
+        manifest = read_manifest(manifest_path(target))
+    except SetupError as exc:
+        fail(str(exc))
+        manifest = {}
+    custom = manifest.get("models")
+    roles = manifest.get("roles") or {}
 
     config_path = target / ".codex" / "config.toml"
     if not config_path.is_file():
@@ -1202,10 +1390,13 @@ def run_doctor(argv: list[str]) -> int:
             else:
                 fail(".codex/config.toml: [agents] enabled is not true, so subagents cannot spawn")
 
-    for role in ROLES:
+    expected_sandbox = {role: "read-only" for role in READ_ONLY_ROLES}
+    expected_sandbox.update({name: spec.get("sandbox") for name, spec in roles.items() if isinstance(spec, dict)})
+    for role in (*ROLES, *roles):
         path = target / ".codex" / "agents" / f"{role}.toml"
+        tag = " (custom)" if role in roles else ""
         if not path.is_file():
-            fail(f".codex/agents/{role}.toml is missing")
+            fail(f".codex/agents/{role}.toml is missing{tag}")
             continue
         if not have_toml:
             continue
@@ -1221,12 +1412,13 @@ def run_doctor(argv: list[str]) -> int:
             problems.append("no model pinned")
         if not spec.get("developer_instructions"):
             problems.append("no developer_instructions")
-        if role in READ_ONLY_ROLES and spec.get("sandbox_mode") != "read-only":
+        want = expected_sandbox.get(role)
+        if want == "read-only" and spec.get("sandbox_mode") != "read-only":
             problems.append(f"sandbox_mode is {spec.get('sandbox_mode')!r}, expected 'read-only'")
         if problems:
-            fail(f"{role}: " + "; ".join(problems))
+            fail(f"{role}{tag}: " + "; ".join(problems))
         else:
-            ok(f"{role:<8} {spec['model']} / {spec.get('model_reasoning_effort', 'default')} ({spec.get('sandbox_mode')})")
+            ok(f"{role:<8} {spec['model']} / {spec.get('model_reasoning_effort', 'default')} ({spec.get('sandbox_mode')}){tag}")
 
     if (target / SKILL_REL).is_file():
         ok("sage-orchestrator skill installed")
@@ -1234,19 +1426,19 @@ def run_doctor(argv: list[str]) -> int:
         warn(f"{SKILL_REL} is missing; invoke-by-name ($sage-orchestrator) will not work")
 
     agents_md = target / "AGENTS.md"
-    if agents_md.is_file() and BEGIN in agents_md.read_text(encoding="utf-8", errors="replace"):
-        ok("AGENTS.md contains the orchestration block")
-    else:
+    block = (HERE / "AGENTS.md").read_text(encoding="utf-8").strip("\n")
+    agents_text = agents_md.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n") if agents_md.is_file() else ""
+    if BEGIN not in agents_text:
         warn("AGENTS.md has no orchestration block")
+    elif block not in agents_text:
+        warn("AGENTS.md orchestration block is out of date")
+    else:
+        ok("AGENTS.md contains the orchestration block")
 
-    try:
-        custom = read_manifest(manifest_path(target)).get("models")
-    except SetupError:
-        custom = None
-    plan = matching_plan(target, custom) if custom else None
+    plan = matching_plan(target, custom, roles) if (custom or roles) else None
     if plan:
-        ok(f"installed files match {describe(plan, custom)}")
-    elif (plan := matching_plan(target)):
+        ok(f"installed files match {describe(plan, custom, roles)}")
+    elif not (custom or roles) and (plan := matching_plan(target)):
         ok(f"installed files match the '{plan}' profile exactly")
     elif config_path.is_file():
         warn("installed files differ from every bundled profile (customized, or from an older release)")
@@ -1262,13 +1454,65 @@ def run_doctor(argv: list[str]) -> int:
             ok("project is trusted in Codex, so .codex/ will be loaded")
         else:
             warn("project is not marked trusted in Codex; project .codex/ config is ignored until you trust it")
+    return results
 
+
+def print_doctor(results: list[tuple[str, str]], target: Path) -> int:
     for status, message in results:
         print(f"[{status:>4}] {message}")
     failed = sum(1 for status, _ in results if status == "FAIL")
     print(f"\n{'FAILED' if failed else 'Healthy'}: {failed} failure(s), "
           f"{sum(1 for s, _ in results if s == 'warn')} warning(s) in {target}")
     return 1 if failed else 0
+
+
+# Doctor findings that rewriting files cannot change.
+UNFIXABLE = ("not marked trusted", "Python 3.11+ is needed")
+
+
+def run_doctor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="install.py doctor", description="Validate an installed project.")
+    parser.add_argument("--target", default=".", help="project directory (default: current directory)")
+    parser.add_argument("--fix", action="store_true", help="restore missing or outdated files from the recorded plan")
+    parser.add_argument("--overwrite", action="store_true", help="with --fix: also replace files you edited")
+    parser.add_argument("--dry-run", action="store_true", help="with --fix: show the repairs without writing")
+    args = parser.parse_args(argv)
+    if (args.overwrite or args.dry_run) and not args.fix:
+        parser.error("--overwrite and --dry-run only apply with --fix")
+    target = Path(args.target).expanduser().resolve()
+
+    results = doctor_checks(target)
+    status = print_doctor(results, target)
+    if not args.fix:
+        if any(s != "ok" and not any(text in m for text in UNFIXABLE) for s, m in results):
+            print(f"Repair with: python3 {Path(__file__).name} doctor --target {target} --fix")
+        return status
+
+    installed = manifest_path(target).is_file() or (target / ".codex").is_dir() or (target / SKILL_REL).is_file()
+    if not installed:
+        print(f"\nNothing to fix: codesage-orchestrator is not installed in {target}. Install it first.")
+        return status
+    if all(s == "ok" or any(text in m for text in UNFIXABLE) for s, m in results):
+        print("\nNothing that --fix can repair.")
+        if any("not marked trusted" in m for _, m in results):
+            print("Trust the project by opening it in Codex once and accepting the trust prompt.")
+        return status
+    print("\n--- fix " + "-" * 60)
+    fix_args = argparse.Namespace(
+        target=str(target), plan=None, only=None, yes=True, overwrite=args.overwrite, dry_run=args.dry_run,
+        default_models=False, role=None, drop_role=None, **{flag: None for flag, _ in MODEL_SLOTS.values()},
+    )
+    run_project_install(fix_args, action="fix")
+    if args.dry_run:
+        return status
+    print("\n--- after fix " + "-" * 54)
+    results = doctor_checks(target)
+    status = print_doctor(results, target)
+    if any("not marked trusted" in message for _, message in results):
+        print("Trust can't be fixed from here: open the project in Codex once and accept the trust prompt.")
+    if any("differ from every bundled profile" in message for _, message in results) and not args.overwrite:
+        print("Some files still differ because you edited them. Add --overwrite to replace them.")
+    return status
 
 
 # --------------------------------------------------------------------------- main
@@ -1288,6 +1532,18 @@ def add_model_options(parser: argparse.ArgumentParser, persistent: bool = True) 
             action="store_true",
             help="drop model choices saved by an earlier install and use the plan's models",
         )
+
+
+def add_role_options(parser: argparse.ArgumentParser, persistent: bool = True) -> None:
+    group = parser.add_argument_group(
+        "custom roles",
+        "Add your own subagent roles next to scout, builder, verifier, scholar, and critic. "
+        "A role file is Markdown: front matter (description, sandbox, model, blurb, use) and then the prompt. "
+        "See guides/custom-roles.md",
+    )
+    group.add_argument("--role", action="append", metavar="FILE", help="add or replace a custom role (repeatable)")
+    if persistent:
+        group.add_argument("--drop-role", action="append", metavar="NAME", help="remove a saved custom role (repeatable)")
 
 
 def pick_models(args: argparse.Namespace, plan: str, saved: dict | None, action: str) -> dict:
@@ -1323,6 +1579,7 @@ def add_project_options(parser: argparse.ArgumentParser, include_only: bool = Tr
     parser.add_argument("--overwrite", action="store_true", help="replace existing files that differ")
     parser.add_argument("--dry-run", action="store_true", help="show the changes without writing")
     add_model_options(parser)
+    add_role_options(parser)
 
 
 def main(argv: list[str]) -> int:
@@ -1341,6 +1598,7 @@ def main(argv: list[str]) -> int:
             parser.add_argument("--overwrite", action="store_true", help="replace changed role and skill files")
             parser.add_argument("--dry-run", action="store_true", help="show the changes without writing")
             add_model_options(parser)
+            add_role_options(parser)
             return run_global_install(parser.parse_args(argv[1:]))
         if argv[:1] == ["update"]:
             parser = argparse.ArgumentParser(prog="install.py update", description="Update a project or global installation safely.")
@@ -1367,6 +1625,7 @@ def main(argv: list[str]) -> int:
             parser.add_argument("--overwrite", action="store_true", help="replace an existing ZIP")
             parser.add_argument("--dry-run", action="store_true", help="show what would be bundled")
             add_model_options(parser, persistent=False)
+            add_role_options(parser, persistent=False)
             return run_bundle(parser.parse_args(argv[1:]))
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         add_project_options(parser)

@@ -36,12 +36,16 @@ If codesage-orchestrator is useful to you, you can support its development throu
 - **Safe re-runs.** Unchanged files are skipped, and changed files are kept unless you pass `--overwrite`. It never
   writes through symlinks. The `AGENTS.md` block sits between markers, so updates replace it in place
   instead of appending duplicates.
-- **`doctor` command.** Validates the installed TOML, role pins, and read-only sandboxes. It also tells you whether the files
-  match a bundled plan and whether Codex actually trusts the project (untrusted projects ignore `.codex/`).
-- **Faster token reports.** `scripts/token_usage.py` pre-filters rollout lines before parsing and adds CSV
-  output.
+- **`doctor` command.** Validates the installed TOML, role pins, read-only sandboxes, and the `AGENTS.md`
+  block. It also tells you whether the files match a bundled plan and whether Codex actually trusts the
+  project (untrusted projects ignore `.codex/`). `doctor --fix` repairs what it finds.
+- **Custom roles.** Add your own subagents (docs, migrations, …) from a Markdown file. They are generated,
+  installed, checked, and uninstalled like the built-in five.
+- **Token and cost reports.** `scripts/token_usage.py` pre-filters rollout lines before parsing, adds CSV
+  output, estimates cost from your own price file, and compares two runs side by side.
 - **Tighter orchestration skill.** It covers a solo-vs-orchestrate triage, a six-line delegation contract,
-  a failure playbook, and a pre-answer checklist.
+  a protocol for merging parallel builders, a retry and escalation budget, a stop rule for fix and verify
+  loops, and a pre-answer checklist.
 
 ## Plans
 
@@ -100,6 +104,8 @@ You can also call `python3 install.py ...` directly on any OS.
 | `--workers MODEL[:EFFORT]` | model for scout, builder, verifier, and scholar |
 | `--critic MODEL[:EFFORT]` | model for the critic |
 | `--default-models` | forget saved model choices and use the plan's models again |
+| `--role FILE` | add or replace a [custom role](guides/custom-roles.md) (repeatable) |
+| `--drop-role NAME` | remove a saved custom role (repeatable) |
 
 What lands in the target:
 
@@ -116,14 +122,21 @@ Then check it:
 
 ```bash
 python3 install.py doctor --target ../my-app
+python3 install.py doctor --target ../my-app --fix --dry-run   # preview repairs
+python3 install.py doctor --target ../my-app --fix             # restore missing or outdated files
 ```
+
+`--fix` reinstalls from the plan, models, and custom roles recorded in the manifest. It restores missing
+files and refreshes an outdated `AGENTS.md` block or files you have not edited. It keeps files you
+changed unless you add `--overwrite`. It cannot trust the project for you; do that in Codex.
 
 Codex only loads project-scoped `.codex/` for **trusted** projects. Open Codex in the project once and
 trust it. `doctor` warns you if you haven't.
 
 The installer records the files it manages in `.codesage-orchestrator/manifest.json`. `update` uses the
-recorded plan when `--plan` is omitted, preserves files you edited unless `--overwrite` is passed, and
-updates the orchestration block in place. `uninstall` removes only pristine managed files and always
+recorded plan when `--plan` is omitted. It refreshes managed files you have not touched, preserves files you
+edited unless `--overwrite` is passed, removes managed files the new setup no longer needs (such as a
+dropped custom role) if they are unedited, and updates the orchestration block in place. `uninstall` removes only pristine managed files and always
 preserves modified files. The manifest is removed when the installation is fully removed.
 
 ## Choose your own models
@@ -152,6 +165,16 @@ python3 install.py global --plan lite --orchestrator sol --workers luna --yes
   `--default-models`. `doctor` reports the install as `<plan> with custom models`.
 - Role files, `[agents] default_subagent_*`, and the skill's topology table are all generated from the
   models you choose, so they stay in sync.
+
+## Add your own roles
+
+```bash
+python3 install.py update --target ../my-app --role roles/docs.md --yes
+```
+
+A role file is Markdown: front matter with `description`, `sandbox`, and `model` (`workers`, `critic`, or
+`MODEL[:EFFORT]`), then the prompt. The role gets its own `.codex/agents/docs.toml` and a row in the skill's
+tables, and it is saved in the manifest so later updates keep it. See [guides/custom-roles.md](guides/custom-roles.md).
 
 ## Global setup
 
@@ -212,7 +235,12 @@ verifier for the export endpoint, and critic on the final diff.
 scripts/token_usage.py sessions --date 2026-09-12          # orchestrated sessions that day
 scripts/token_usage.py report                              # newest session with subagents
 scripts/token_usage.py report 01a0954b --format csv > run.csv
+scripts/token_usage.py compare 01a0954b 7c3e2f10                # plus vs lite on the same prompt
+scripts/token_usage.py --prices prices.json report             # add an estimated cost column
 ```
+
+Costs come from a price file you maintain (default `~/.codex/codesage-prices.json`). No prices are built
+in. See [guides/token-usage.md](guides/token-usage.md#estimated-cost).
 
 It reads the rollout logs Codex already writes to `~/.codex/sessions` (or `$CODEX_HOME/sessions`) and never
 modifies them.

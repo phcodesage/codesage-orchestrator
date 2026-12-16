@@ -28,30 +28,35 @@ ROLES = {
     "scout": {
         "sandbox": "read-only",
         "blurb": "read-only mapping",
+        "use": "mapping code paths, locating symbols, configs, and tests",
         "description": "Read-only reconnaissance. Use before implementation to map code paths, "
         "symbols, configuration, and existing tests.",
     },
     "builder": {
         "sandbox": "workspace-write",
         "blurb": "bounded implementation",
+        "use": "one bounded implementation with named file ownership",
         "description": "Implementation subagent for one bounded contract with named file ownership "
         "and acceptance criteria.",
     },
     "verifier": {
         "sandbox": "workspace-write",
         "blurb": "tests and reproduction",
+        "use": "reproducing bugs, targeted test runs, adding tests on request",
         "description": "Independent verification. Use to reproduce failures, run targeted tests, "
         "and report pass/fail with exact evidence.",
     },
     "scholar": {
         "sandbox": "read-only",
         "blurb": "external facts",
+        "use": "version-specific API or framework facts from primary sources",
         "description": "Read-only technical research for version-specific APIs, framework "
         "behavior, and dependency facts from primary sources.",
     },
     "critic": {
         "sandbox": "read-only",
         "blurb": "independent review",
+        "use": "independent review of the finished diff",
         "description": "Read-only reviewer of a finished diff: correctness, regressions, security, "
         "data integrity, concurrency, and missing tests.",
     },
@@ -100,8 +105,35 @@ def toml_multiline(value: str) -> str:
     return '"""\n' + value.replace("\\", "\\\\").rstrip("\n") + '\n"""'
 
 
+SANDBOXES = ("read-only", "workspace-write")
+
+
+def all_roles(profile: dict) -> dict[str, dict]:
+    """Built-in roles followed by any custom roles the profile carries.
+
+    A custom role spec has: description, sandbox, blurb, use, model (model, effort),
+    and instructions (the developer prompt text).
+    """
+    roles = dict(ROLES)
+    for name, spec in (profile.get("custom_roles") or {}).items():
+        if name in ROLES or name == "root":
+            raise ValueError(f"custom role {name!r} clashes with a built-in role")
+        roles[name] = spec
+    return roles
+
+
 def role_model(profile: dict, role: str) -> tuple[str, str]:
+    custom = (profile.get("custom_roles") or {}).get(role)
+    if custom:
+        return tuple(custom["model"])
     return profile["critic"] if role == "critic" else profile["workers"]
+
+
+def role_instructions(profile: dict, role: str) -> str:
+    custom = (profile.get("custom_roles") or {}).get(role)
+    if custom:
+        return custom["instructions"]
+    return (TEMPLATES / "roles" / f"{role}.md").read_text(encoding="utf-8")
 
 
 def render_config(plan: str, profile: dict) -> str:
@@ -132,9 +164,9 @@ default_subagent_reasoning_effort = {toml_string(sub_effort)}
 
 
 def render_role(role: str, profile: dict) -> str:
-    spec = ROLES[role]
+    spec = all_roles(profile)[role]
     model, effort = role_model(profile, role)
-    instructions = (TEMPLATES / "roles" / f"{role}.md").read_text(encoding="utf-8")
+    instructions = role_instructions(profile, role)
     return f"""{HEADER}name = {toml_string(role)}
 description = {toml_string(spec['description'])}
 
@@ -148,11 +180,17 @@ developer_instructions = {toml_multiline(instructions)}
 
 def render_skill(profile: dict) -> str:
     root_model, root_effort = profile["root"]
+    roles = all_roles(profile)
     rows = [("root", root_model, root_effort, "plans, integrates, verifies")]
-    rows += [(role, *role_model(profile, role), ROLES[role]["blurb"]) for role in ROLES]
+    rows += [(role, *role_model(profile, role), spec["blurb"]) for role, spec in roles.items()]
     width = max(len(model) for _, model, _, _ in rows)
+    name_width = max(9, max(len(name) + 1 for name, _, _, _ in rows))
     topology = "\n".join(
-        f"{name:<9} {model:<{width}}  {effort:<6}  {blurb}" for name, model, effort, blurb in rows
+        f"{name:<{name_width}} {model:<{width}}  {effort:<6}  {blurb}" for name, model, effort, blurb in rows
+    )
+    roles_table = "\n".join(
+        ["| Role | Sandbox | Use it for |", "|---|---|---|"]
+        + [f"| `{role}` | {spec['sandbox']} | {spec['use']} |" for role, spec in roles.items()]
     )
     description = (
         f"Orchestrate multi-step Codex coding work ({profile['title']} profile: {root_model} "
@@ -166,6 +204,7 @@ def render_skill(profile: dict) -> str:
         "description": description,
         "title": profile["title"],
         "topology": topology,
+        "roles_table": roles_table,
         "threads": str(profile["threads"]),
     }.items():
         text = text.replace("{{" + key + "}}", value)
@@ -177,7 +216,7 @@ def render_skill(profile: dict) -> str:
 def render_plan(plan: str, profile: dict) -> dict[Path, str]:
     """Render one plan's files, keyed by path relative to profiles/<plan>/."""
     files: dict[Path, str] = {Path("codex") / "config.toml": render_config(plan, profile)}
-    for role in ROLES:
+    for role in all_roles(profile):
         files[Path("codex") / "agents" / f"{role}.toml"] = render_role(role, profile)
     files[Path("agents") / "skills" / SKILL_NAME / "SKILL.md"] = render_skill(profile)
     return files

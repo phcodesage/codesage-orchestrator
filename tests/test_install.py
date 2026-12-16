@@ -7,6 +7,12 @@ import unittest
 import zipfile
 from pathlib import Path
 
+try:
+    import tomllib  # noqa: F401
+    HAVE_TOML = True
+except ImportError:  # Python < 3.11: doctor only checks file presence
+    HAVE_TOML = False
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "install.py"
 
@@ -298,6 +304,194 @@ class ModelSelectionTests(unittest.TestCase):
         self.run_ok("bundle", "--plan", "lite", "--orchestrator", "sol", "--output", str(output))
         with zipfile.ZipFile(output) as archive:
             self.assertIn("gpt-6-sol", archive.read("sage-orchestrator/SKILL.md").decode())
+
+
+DOCS_ROLE = """---
+description: Writes and updates user-facing documentation for a finished change.
+sandbox: workspace-write
+model: critic
+blurb: documentation
+use: README and guide updates after a change lands
+---
+You are docs, a documentation subagent.
+
+Edit only the documentation files named in your contract.
+"""
+
+
+class CustomRoleTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.target = base / "app"
+        self.target.mkdir()
+        self.role = base / "docs.md"
+        self.role.write_text(DOCS_ROLE)
+        self.env = dict(os.environ, CODEX_HOME=str(base / "codex-home"))
+
+    def run_ok(self, *args):
+        result = run(*args, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def manifest(self):
+        return json.loads((self.target / ".codesage-orchestrator" / "manifest.json").read_text())
+
+    def test_role_is_rendered_saved_and_doctored(self):
+        self.run_ok("--target", str(self.target), "--plan", "plus", "--role", str(self.role), "--yes")
+        role = (self.target / ".codex" / "agents" / "docs.toml").read_text()
+        self.assertIn('name = "docs"', role)
+        self.assertIn('model = "gpt-6-astra"', role)  # follows the plan's critic slot
+        self.assertIn('sandbox_mode = "workspace-write"', role)
+        self.assertIn("You are docs, a documentation subagent.", role)
+        skill = (self.target / ".agents" / "skills" / "sage-orchestrator" / "SKILL.md").read_text()
+        self.assertRegex(skill, r"\ndocs\s+gpt-6-astra\s+low\s+documentation")
+        self.assertIn("| `docs` | workspace-write | README and guide updates after a change lands |", skill)
+        self.assertEqual(self.manifest()["roles"]["docs"]["model"], "critic")
+
+        doctor = self.run_ok("doctor", "--target", str(self.target))
+        if HAVE_TOML:
+            self.assertIn("(custom)", doctor.stdout)
+        self.assertIn("custom roles: docs", doctor.stdout)
+        # The saved role survives an update without --role.
+        self.assertIn("Already up to date", self.run_ok("update", "--target", str(self.target), "--yes").stdout)
+
+    def test_role_follows_slot_when_models_change(self):
+        self.run_ok("--target", str(self.target), "--plan", "plus", "--role", str(self.role), "--yes")
+        self.run_ok("update", "--target", str(self.target), "--critic", "gpt-5.6-luna:low", "--yes")
+        self.assertIn('model = "gpt-5.6-luna"', (self.target / ".codex" / "agents" / "docs.toml").read_text())
+
+    def test_drop_role_removes_files_and_refreshes_skill(self):
+        self.run_ok("--target", str(self.target), "--plan", "plus", "--role", str(self.role), "--yes")
+        result = self.run_ok("update", "--target", str(self.target), "--drop-role", "docs", "--yes")
+        self.assertIn("removed 1", result.stdout)
+        self.assertFalse((self.target / ".codex" / "agents" / "docs.toml").exists())
+        self.assertNotIn("roles", self.manifest())
+        self.assertIn("match the 'plus' profile exactly", self.run_ok("doctor", "--target", str(self.target)).stdout)
+
+    def test_drop_role_keeps_edited_role_file(self):
+        self.run_ok("--target", str(self.target), "--role", str(self.role), "--yes")
+        docs = self.target / ".codex" / "agents" / "docs.toml"
+        docs.write_text(docs.read_text() + "# mine\n")
+        self.run_ok("update", "--target", str(self.target), "--drop-role", "docs", "--yes")
+        self.assertIn("# mine", docs.read_text())
+
+    def test_uninstall_removes_custom_role(self):
+        self.run_ok("--target", str(self.target), "--role", str(self.role), "--yes")
+        self.run_ok("uninstall", "--target", str(self.target), "--yes")
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_invalid_roles_are_rejected_before_writing(self):
+        cases = {
+            "scout.md": ("---\ndescription: x\n---\nprompt\n", "built-in role"),
+            "nodesc.md": ("---\nsandbox: read-only\n---\nprompt\n", "'description' is required"),
+            "danger.md": ("---\ndescription: x\nsandbox: danger-full-access\n---\nprompt\n", "sandbox must be"),
+            "empty.md": ("---\ndescription: x\n---\n\n", "prompt (text after the front matter) is empty"),
+            "Bad Name.md": ("---\ndescription: x\n---\nprompt\n", "must be lowercase"),
+            "typo.md": ("---\ndescripton: x\n---\nprompt\n", "expected one of"),
+            "quotes.md": ('---\ndescription: x\n---\nuse """ here\n', 'must not contain """'),
+        }
+        for name, (text, message) in cases.items():
+            with self.subTest(name):
+                path = Path(self._tmp.name) / name
+                path.write_text(text)
+                result = run("--target", str(self.target), "--role", str(path), "--yes", env=self.env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+        self.assertEqual(list(self.target.iterdir()), [])
+        result = run("--target", str(self.target), "--drop-role", "ghost", "--yes", env=self.env)
+        self.assertIn("no custom role named 'ghost'", result.stderr)
+
+    def test_explicit_model_and_bundle(self):
+        role = Path(self._tmp.name) / "migrator.md"
+        role.write_text("---\ndescription: Runs schema migrations.\nmodel: gpt-5.6-luna:max\n---\nYou are migrator.\n")
+        self.run_ok("--target", str(self.target), "--role", str(role), "--yes")
+        text = (self.target / ".codex" / "agents" / "migrator.toml").read_text()
+        self.assertIn('model_reasoning_effort = "max"', text)
+        self.assertIn('sandbox_mode = "read-only"', text)  # the safe default
+        output = Path(self._tmp.name) / "skill.zip"
+        self.run_ok("bundle", "--plan", "lite", "--role", str(role), "--output", str(output))
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn("| `migrator` | read-only |", archive.read("sage-orchestrator/SKILL.md").decode())
+
+
+class DoctorFixTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.target = Path(self._tmp.name) / "app"
+        self.target.mkdir()
+        self.env = dict(os.environ, CODEX_HOME=str(Path(self._tmp.name) / "codex-home"))
+
+    def doctor(self, *extra):
+        return run("doctor", "--target", str(self.target), *extra, env=self.env)
+
+    def break_install(self):
+        result = run("--target", str(self.target), "--plan", "lite", "--yes", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.target / ".codex" / "agents" / "critic.toml").unlink()
+        agents_md = self.target / "AGENTS.md"
+        agents_md.write_text(agents_md.read_text().replace("For non-trivial", "OLD. For non-trivial"))
+        scout = self.target / ".codex" / "agents" / "scout.toml"
+        scout.write_text(scout.read_text().replace('"read-only"', '"workspace-write"'))
+
+    def test_doctor_suggests_fix_and_flags_stale_agents_block(self):
+        self.break_install()
+        result = self.doctor()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("orchestration block is out of date", result.stdout)
+        self.assertIn("--fix", result.stdout)
+
+    def test_fix_dry_run_writes_nothing(self):
+        self.break_install()
+        result = self.doctor("--fix", "--dry-run")
+        self.assertIn("+ .codex/agents/critic.toml", result.stdout.replace(os.sep, "/"))
+        self.assertIn("Dry run", result.stdout)
+        self.assertFalse((self.target / ".codex" / "agents" / "critic.toml").exists())
+
+    def test_fix_restores_managed_files_and_keeps_edits(self):
+        self.break_install()
+        result = self.doctor("--fix")
+        if HAVE_TOML:
+            self.assertEqual(result.returncode, 1, result.stdout)  # the edited scout still fails
+        self.assertTrue((self.target / ".codex" / "agents" / "critic.toml").is_file())
+        self.assertNotIn("OLD.", (self.target / "AGENTS.md").read_text())
+        self.assertIn("Add --overwrite", result.stdout)
+
+        result = self.doctor("--fix", "--overwrite")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            (self.target / ".codex" / "agents" / "scout.toml").read_bytes(),
+            (ROOT / "profiles" / "lite" / "codex" / "agents" / "scout.toml").read_bytes(),
+        )
+
+    def test_fix_refuses_empty_directory(self):
+        result = self.doctor("--fix")
+        self.assertIn("Nothing to fix", result.stdout)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_fix_only_flags_need_fix(self):
+        result = self.doctor("--overwrite")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only apply with --fix", result.stderr)
+
+
+class PristineRefreshTests(unittest.TestCase):
+    def test_update_refreshes_unedited_files_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            self.assertEqual(run("--target", tmp, "--plan", "lite", "--yes").returncode, 0)
+            # Switching plans changes every role file, but none were edited, so no --overwrite is needed.
+            result = run("update", "--target", tmp, "--plan", "plus", "--yes")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("unedited installer output and will be refreshed", result.stdout)
+            self.assertNotIn("Keeping", result.stdout)
+            self.assertEqual(
+                (target / ".codex" / "config.toml").read_bytes(),
+                (ROOT / "profiles" / "plus" / "codex" / "config.toml").read_bytes(),
+            )
+            self.assertIn("Already up to date", run("update", "--target", tmp, "--yes").stdout)
 
 
 if __name__ == "__main__":
