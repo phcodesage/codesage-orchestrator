@@ -8,8 +8,12 @@ split by thread, role, and model.
 
   scripts/token_usage.py sessions [--date YYYY-MM-DD] [--limit N]
   scripts/token_usage.py report [SESSION_ID_PREFIX] [--date YYYY-MM-DD] [--format md|json|csv]
+  scripts/token_usage.py compare SESSION_A SESSION_B     # side by side, e.g. plus vs lite on one task
 
 `report` without an id picks the newest session that spawned subagents.
+Costs appear when a price file exists: --prices FILE, $CODESAGE_PRICES, or
+$CODEX_HOME/codesage-prices.json (see guides/token-usage.md). Without one, no
+cost is shown; no prices are built in, because they change.
 Read-only and standard library only.
 """
 
@@ -168,6 +172,82 @@ def session_start(session_id: str, items: list[tuple[Path, dict]]) -> datetime:
     return parse_time(root.get("timestamp")) or EPOCH
 
 
+# --------------------------------------------------------------------------- prices
+
+
+def default_prices_path() -> Path:
+    env = os.environ.get("CODESAGE_PRICES")
+    if env:
+        return Path(env)
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "codesage-prices.json"
+
+
+def load_prices(path: Path | None) -> dict | None:
+    """Return {"currency", "per", "models": {slug: {input, cached_input, output}}} or None.
+
+    An explicit path must exist; the default location is optional.
+    """
+    explicit = path is not None
+    path = path or default_prices_path()
+    if not path.is_file():
+        if explicit:
+            raise SystemExit(f"price file not found: {path}")
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"price file {path} is not valid JSON: {exc}")
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict):
+        raise SystemExit(f'price file {path} needs a "models" object: {{"gpt-x": {{"input": 1.0, "cached_input": 0.1, "output": 8.0}}}}')
+    per = data.get("per", 1_000_000)
+    if not isinstance(per, (int, float)) or per <= 0:
+        raise SystemExit(f'price file {path}: "per" must be a positive number of tokens')
+    clean = {}
+    for slug, rates in models.items():
+        if not isinstance(rates, dict):
+            continue
+        try:
+            entry = {key: float(rates[key]) for key in ("input", "output")}
+            entry["cached_input"] = float(rates.get("cached_input", rates["input"]))
+        except (KeyError, TypeError, ValueError):
+            raise SystemExit(f"price file {path}: {slug} needs numeric input and output (cached_input optional)")
+        clean[slug] = entry
+    return {"currency": str(data.get("currency", "USD")), "per": float(per), "models": clean, "path": str(path)}
+
+
+def price_for(prices: dict | None, model: str) -> dict | None:
+    if not prices:
+        return None
+    models = prices["models"]
+    if model in models:
+        return models[model]
+    # Allow a family entry such as "gpt-6-astra" to cover dated variants like "gpt-6-astra-2026-10-01".
+    prefixes = [slug for slug in models if model.startswith(slug + "-")]
+    return models[max(prefixes, key=len)] if prefixes else models.get("*")
+
+
+def cost_of(usage: dict, rates: dict | None, per: float) -> float | None:
+    """Uncached input, cached input, and output at their rates. Reasoning tokens are part of
+    output_tokens in Codex usage records, so they are not added again."""
+    if rates is None:
+        return None
+    uncached = usage.get("input_tokens", 0) - usage.get("cached_input_tokens", 0)
+    return (
+        uncached * rates["input"]
+        + usage.get("cached_input_tokens", 0) * rates["cached_input"]
+        + usage.get("output_tokens", 0) * rates["output"]
+    ) / per
+
+
+def money(value: float | None, prices: dict | None) -> str:
+    if value is None:
+        return "?"
+    symbol = "$" if prices and prices["currency"] == "USD" else ""
+    suffix = "" if symbol else f" {prices['currency'] if prices else ''}".rstrip()
+    return f"{symbol}{value:,.4f}{suffix}" if value < 1 else f"{symbol}{value:,.2f}{suffix}"
+
+
 # --------------------------------------------------------------------------- output
 
 
@@ -195,7 +275,7 @@ def rows(threads: list[dict], include_auto_review: bool):
             yield thread, model, usage
 
 
-def render_md(session_id: str, threads: list[dict], include_auto_review: bool) -> str:
+def render_md(session_id: str, threads: list[dict], include_auto_review: bool, prices: dict | None = None) -> str:
     root = next((t for t in threads if t["role"] == "root"), threads[0])
     counted = [t for t in threads if t["counted"] or include_auto_review]
     starts = [t["started"] for t in threads if t["started"]]
@@ -216,11 +296,15 @@ def render_md(session_id: str, threads: list[dict], include_auto_review: bool) -
             f"5h {window(first, 'primary')} -> {window(last, 'primary')}, "
             f"7d {window(first, 'secondary')} -> {window(last, 'secondary')}"
         )
+    priced = prices is not None
+    cost_head, cost_rule = (" Est. cost |", "---:|") if priced else ("", "")
     out += [
         "",
-        "| Thread | Role | Model / effort | Responses | Uncached in | Cached in | Output | Reasoning | Duration |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        f"| Thread | Role | Model / effort | Responses | Uncached in | Cached in | Output | Reasoning | Duration |{cost_head}",
+        f"|---|---|---|---:|---:|---:|---:|---:|---:|{cost_rule}",
     ]
+    unpriced: set[str] = set()
+    by_model_cost: dict[str, float | None] = {}
     by_model: dict[str, Counter] = defaultdict(Counter)
     model_threads: Counter = Counter()
     for thread, model, usage in rows(threads, include_auto_review):
@@ -231,44 +315,77 @@ def render_md(session_id: str, threads: list[dict], include_auto_review: bool) -
             f"{n(usage['input_tokens'] - usage['cached_input_tokens'])} | {n(usage['cached_input_tokens'])} | "
             f"{n(usage['output_tokens'])} | {n(usage['reasoning_output_tokens'])} | "
             f"{duration(thread['started'], thread['ended'])} |"
+            + (f" {money(cost_of(usage, price_for(prices, model), prices['per']), prices)} |" if priced else "")
         )
+        if priced:
+            cost = cost_of(usage, price_for(prices, model), prices["per"])
+            if cost is None:
+                unpriced.add(model)
+                by_model_cost[model] = None
+            elif by_model_cost.get(model, 0) is not None:
+                by_model_cost[model] = by_model_cost.get(model, 0) + cost
         by_model[model].update(usage)
         by_model[model]["responses"] += thread["responses"].get(model, 0)
         model_threads[model] += 1
 
     total: Counter = Counter()
-    out += ["", "| Model | Threads | Responses | Uncached in | Cached in | Output | Reasoning |", "|---|---:|---:|---:|---:|---:|---:|"]
+    out += [
+        "",
+        f"| Model | Threads | Responses | Uncached in | Cached in | Output | Reasoning |{cost_head}",
+        f"|---|---:|---:|---:|---:|---:|---:|{cost_rule}",
+    ]
     for model, usage in sorted(by_model.items()):
         total.update(usage)
         out.append(
             f"| {model} | {model_threads[model]} | {usage['responses']} | "
             f"{n(usage['input_tokens'] - usage['cached_input_tokens'])} | {n(usage['cached_input_tokens'])} | "
             f"{n(usage['output_tokens'])} | {n(usage['reasoning_output_tokens'])} |"
+            + (f" {money(by_model_cost.get(model), prices)} |" if priced else "")
         )
+    known = [c for c in by_model_cost.values() if c is not None]
+    total_cost = sum(known) if priced and known else None
     out.append(
         f"| **all** | {sum(model_threads.values())} | {total['responses']} | "
         f"{n(total['input_tokens'] - total['cached_input_tokens'])} | {n(total['cached_input_tokens'])} | "
         f"{n(total['output_tokens'])} | {n(total['reasoning_output_tokens'])} |"
+        + (f" {'≥ ' if unpriced and total_cost is not None else ''}{money(total_cost, prices)} |" if priced else "")
     )
     if total["input_tokens"]:
         out += ["", f"Cached share of input: {100 * total['cached_input_tokens'] / total['input_tokens']:.1f}%"]
+    if priced:
+        out += ["", f"Est. cost uses API rates from `{prices['path']}` (per {prices['per']:,.0f} tokens). "
+                "Subscription plans are metered by rate-limit windows, not by these prices."]
+        if unpriced:
+            out.append(f"No price for: {', '.join(sorted(unpriced))}; add them to the price file.")
     skipped = [t for t in threads if t not in counted]
     if skipped:
         out += ["", f"Excluded {len(skipped)} Codex auto-review thread(s); pass --include-auto-review to count them."]
     return "\n".join(out)
 
 
-def render_json(session_id: str, threads: list[dict]) -> str:
+def render_json(session_id: str, threads: list[dict], prices: dict | None = None) -> str:
     def encode(value):
         return value.isoformat() if isinstance(value, datetime) else str(value)
 
-    return json.dumps({"session_id": session_id, "threads": threads}, indent=2, default=encode)
+    report: dict = {"session_id": session_id, "threads": threads}
+    if prices:
+        for thread in threads:
+            thread["est_cost"] = {
+                model: cost_of(usage, price_for(prices, model), prices["per"]) for model, usage in thread["usage"].items()
+            }
+        report["currency"] = prices["currency"]
+    return json.dumps(report, indent=2, default=encode)
 
 
-def render_csv(session_id: str, threads: list[dict], include_auto_review: bool) -> str:
+def cost_csv(usage: dict, model: str, prices: dict | None) -> str:
+    cost = cost_of(usage, price_for(prices, model), prices["per"]) if prices else None
+    return "" if cost is None else f"{cost:.6f}"
+
+
+def render_csv(session_id: str, threads: list[dict], include_auto_review: bool, prices: dict | None = None) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["session_id", "thread_id", "role", "model", "effort", "responses", *FIELDS, "seconds"])
+    writer.writerow(["session_id", "thread_id", "role", "model", "effort", "responses", *FIELDS, "seconds", "est_cost"])
     for thread, model, usage in rows(threads, include_auto_review):
         seconds = (
             int((thread["ended"] - thread["started"]).total_seconds()) if thread["started"] and thread["ended"] else ""
@@ -277,16 +394,156 @@ def render_csv(session_id: str, threads: list[dict], include_auto_review: bool) 
             [session_id, thread["id"], thread["role"], model, thread["effort"] or "", thread["responses"].get(model, 0)]
             + [usage.get(field, 0) for field in FIELDS]
             + [seconds]
+            + [cost_csv(usage, model, prices)]
         )
     return buffer.getvalue().rstrip("\n")
+
+
+# --------------------------------------------------------------------------- compare
+
+
+def summarize(threads: list[dict], include_auto_review: bool, prices: dict | None) -> dict:
+    """Totals and per-role numbers for one session, used by compare."""
+    counted = [t for t in threads if t["counted"] or include_auto_review]
+    totals: Counter = Counter()
+    roles: dict[str, Counter] = defaultdict(Counter)
+    cost: float | None = 0.0 if prices else None
+    role_cost: dict[str, float | None] = defaultdict(float)
+    for thread, model, usage in rows(threads, include_auto_review):
+        totals.update(usage)
+        totals["responses"] += thread["responses"].get(model, 0)
+        roles[thread["role"]].update(usage)
+        if prices:
+            value = cost_of(usage, price_for(prices, model), prices["per"])
+            cost = None if value is None or cost is None else cost + value
+            current = role_cost[thread["role"]]
+            role_cost[thread["role"]] = None if value is None or current is None else current + value
+    for thread in counted:
+        roles[thread["role"]]["threads"] += 1
+    starts = [t["started"] for t in threads if t["started"]]
+    ends = [t["ended"] for t in threads if t["ended"]]
+    seconds = int((max(ends) - min(starts)).total_seconds()) if starts and ends else None
+    limited = sorted((t for t in threads if t["rate_limits_last"]), key=lambda t: t["started"] or EPOCH)
+    window_delta = None
+    if limited:
+        first = (limited[0]["rate_limits_first"] or {}).get("primary") or {}
+        last = (max(limited, key=lambda t: t["ended"] or EPOCH)["rate_limits_last"] or {}).get("primary") or {}
+        if "used_percent" in first and "used_percent" in last:
+            window_delta = float(last["used_percent"]) - float(first["used_percent"])
+    return {
+        "subagents": sum(1 for t in counted if t["role"] != "root"),
+        "responses": totals["responses"],
+        "uncached": totals["input_tokens"] - totals["cached_input_tokens"],
+        "cached": totals["cached_input_tokens"],
+        "output": totals["output_tokens"],
+        "reasoning": totals["reasoning_output_tokens"],
+        "cost": cost,
+        "seconds": seconds,
+        "window": window_delta,
+        "roles": roles,
+        "role_cost": role_cost,
+        "cwd": next((t["cwd"] for t in threads if t["role"] == "root"), threads[0]["cwd"]),
+    }
+
+
+def delta(a, b) -> str:
+    if a is None or b is None:
+        return "-"
+    diff = b - a
+    if not a:
+        return "new" if diff else "0"
+    return f"{diff / a * 100:+.0f}%"
+
+
+def render_compare(ids: tuple[str, str], sums: tuple[dict, dict], prices: dict | None) -> str:
+    a, b = sums
+    label_a, label_b = (f"`{sid[:8]}`" for sid in ids)
+    count = lambda v: "-" if v is None else n(int(v))  # noqa: E731
+    secs = lambda v: "-" if v is None else f"{v // 60}m{v % 60:02d}s"  # noqa: E731
+    pct = lambda v: "-" if v is None else f"{v:+.1f} pp"  # noqa: E731
+    metrics = [
+        ("Subagents", "subagents", count),
+        ("Responses", "responses", count),
+        ("Uncached input", "uncached", count),
+        ("Cached input", "cached", count),
+        ("Output", "output", count),
+        ("Reasoning", "reasoning", count),
+        ("Wall time", "seconds", secs),
+        ("5h window used", "window", pct),
+    ]
+    if prices:
+        metrics.append(("Est. cost", "cost", lambda v: money(v, prices)))
+    out = [
+        f"### Compare {label_a} vs {label_b}",
+        "",
+        f"- A: {label_a} in `{a['cwd']}`",
+        f"- B: {label_b} in `{b['cwd']}`",
+        "",
+        "| Metric | A | B | B vs A |",
+        "|---|---:|---:|---:|",
+    ]
+    for title, key, fmt in metrics:
+        change = "-" if key == "window" and (a[key] is None or b[key] is None) else (
+            f"{b[key] - a[key]:+.1f} pp" if key == "window" else delta(a[key], b[key])
+        )
+        out.append(f"| {title} | {fmt(a[key])} | {fmt(b[key])} | {change} |")
+
+    roles = sorted(set(a["roles"]) | set(b["roles"]), key=lambda r: (r != "root", r))
+    cost_head = " Cost A | Cost B |" if prices else ""
+    out += [
+        "",
+        f"| Role | Threads A | Threads B | Uncached in A | Uncached in B | Output A | Output B |{cost_head}",
+        "|---|---:|---:|---:|---:|---:|---:|" + ("---:|---:|" if prices else ""),
+    ]
+    for role in roles:
+        ra, rb = a["roles"].get(role, Counter()), b["roles"].get(role, Counter())
+        line = (
+            f"| {role} | {ra['threads']} | {rb['threads']} | "
+            f"{n(ra['input_tokens'] - ra['cached_input_tokens'])} | {n(rb['input_tokens'] - rb['cached_input_tokens'])} | "
+            f"{n(ra['output_tokens'])} | {n(rb['output_tokens'])} |"
+        )
+        if prices:
+            ca = a["role_cost"].get(role) if role in a["roles"] else 0.0
+            cb = b["role_cost"].get(role) if role in b["roles"] else 0.0
+            line += f" {money(ca, prices)} | {money(cb, prices)} |"
+        out.append(line)
+    out += ["", "Single runs vary a lot; compare 2-3 runs of the same prompt before drawing conclusions."]
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- main
 
 
+def find_session(groups: dict, prefix: str) -> str:
+    matches = [sid for sid in groups if sid.startswith(prefix)]
+    if len(matches) != 1:
+        print(f"'{prefix}' matched {len(matches)} sessions; use a longer prefix", file=sys.stderr)
+        raise SystemExit(2)
+    return matches[0]
+
+
+def load_threads(groups: dict, session_id: str) -> list[dict]:
+    threads = [analyze(path, meta) for path, meta in groups[session_id]]
+    threads.sort(key=lambda t: (t["role"] != "root", t["started"] or EPOCH))
+    return threads
+
+
+
+def use_utf8_output() -> None:
+    """Reports contain characters such as "≥"; a Windows console's code page can't encode them."""
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "encoding", "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str]) -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sessions-dir", type=Path, default=None, help="default: $CODEX_HOME/sessions or ~/.codex/sessions")
+    parser.add_argument(
+        "--prices", type=Path, default=None,
+        help="JSON price file for cost estimates (default: $CODESAGE_PRICES or $CODEX_HOME/codesage-prices.json if present)",
+    )
     commands = parser.add_subparsers(dest="command")
 
     list_cmd = commands.add_parser("sessions", help="list sessions, newest first")
@@ -300,11 +557,18 @@ def main(argv: list[str]) -> int:
     report_cmd.add_argument("--format", choices=("md", "json", "csv"), default="md")
     report_cmd.add_argument("--include-auto-review", action="store_true", help="count Codex guardian threads in totals")
 
+    compare_cmd = commands.add_parser("compare", help="compare two sessions side by side")
+    compare_cmd.add_argument("session_a", help="baseline session id or unique prefix")
+    compare_cmd.add_argument("session_b", help="session to compare against the baseline")
+    compare_cmd.add_argument("--date", help="only scan one day (YYYY-MM-DD); both sessions must be on it")
+    compare_cmd.add_argument("--include-auto-review", action="store_true", help="count Codex guardian threads in totals")
+
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
         return 2
 
+    prices = load_prices(args.prices) if args.command in ("report", "compare") else None
     sessions_dir = args.sessions_dir or default_sessions_dir()
     if not sessions_dir.is_dir():
         print(f"sessions directory not found: {sessions_dir}", file=sys.stderr)
@@ -331,12 +595,17 @@ def main(argv: list[str]) -> int:
             print("(no sessions with subagents; pass --all to include solo sessions)")
         return 0
 
-    if args.session:
-        matches = [sid for sid in groups if sid.startswith(args.session)]
-        if len(matches) != 1:
-            print(f"'{args.session}' matched {len(matches)} sessions; use a longer prefix", file=sys.stderr)
+    if args.command == "compare":
+        ids = (find_session(groups, args.session_a), find_session(groups, args.session_b))
+        if ids[0] == ids[1]:
+            print("both prefixes name the same session", file=sys.stderr)
             return 2
-        session_id = matches[0]
+        sums = tuple(summarize(load_threads(groups, sid), args.include_auto_review, prices) for sid in ids)
+        print(render_compare(ids, sums, prices))
+        return 0
+
+    if args.session:
+        session_id = find_session(groups, args.session)
     else:
         candidates = [(session_start(sid, items), sid) for sid, items in groups.items() if subagent_count(sid, items)]
         if not candidates:
@@ -344,14 +613,13 @@ def main(argv: list[str]) -> int:
             return 1
         session_id = max(candidates)[1]
 
-    threads = [analyze(path, meta) for path, meta in groups[session_id]]
-    threads.sort(key=lambda t: (t["role"] != "root", t["started"] or EPOCH))
+    threads = load_threads(groups, session_id)
     if args.format == "json":
-        print(render_json(session_id, threads))
+        print(render_json(session_id, threads, prices))
     elif args.format == "csv":
-        print(render_csv(session_id, threads, args.include_auto_review))
+        print(render_csv(session_id, threads, args.include_auto_review, prices))
     else:
-        print(render_md(session_id, threads, args.include_auto_review))
+        print(render_md(session_id, threads, args.include_auto_review, prices))
     return 0
 
 
