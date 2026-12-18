@@ -105,7 +105,7 @@ class CliTests(unittest.TestCase):
         env.pop("CODESAGE_PRICES", None)
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--sessions-dir", str(self.sessions), *args],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True, encoding="utf-8", env=env,
         )
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout if code == 0 else result.stderr

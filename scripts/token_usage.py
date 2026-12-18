@@ -529,7 +529,15 @@ def load_threads(groups: dict, session_id: str) -> list[dict]:
 
 
 
+def use_utf8_output() -> None:
+    """Reports contain characters such as "≥"; a Windows console's code page can't encode them."""
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "encoding", "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str]) -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sessions-dir", type=Path, default=None, help="default: $CODEX_HOME/sessions or ~/.codex/sessions")
     parser.add_argument(
