@@ -302,3 +302,16 @@ a { color: var(--cyan); }
 .cta { background: var(--teal); }
 .cta h2 { color: var(--ink); }
 .button:hover { filter: brightness(1.08); }
+
+/* Donate */
+.top-donate { display:inline-flex; align-items:center; gap:6px; margin-left:auto; margin-right:14px; padding:6px 12px; border-radius:999px; background:var(--teal); color:#fff !important; font-weight:700; font-size:.875rem; text-decoration:none; }
+.top-donate:hover { background:var(--teal-dark); }
+.topbar { display:flex; align-items:center; }
+.donate { display:flex; gap:20px; align-items:center; margin:0 0 28px; padding:26px 30px; border:2px dashed var(--teal); border-radius:24px; background:var(--surface, #fff); }
+.donate-icon { flex:none; display:grid; place-items:center; width:60px; height:60px; border-radius:50%; background:var(--teal-soft); color:var(--teal-dark); }
+.donate h2 { margin:0 0 4px; font-size:1.375rem; }
+.donate p { margin:0 0 14px; color:var(--muted); }
+.donate-actions { display:flex; flex-wrap:wrap; gap:10px; }
+.donate .button.donate-main { background:var(--teal); border-color:var(--teal); color:#fff; }
+.donate .button.donate-main:hover { background:var(--teal-dark); }
+@media (max-width:600px){ .donate { flex-direction:column; align-items:flex-start; padding:22px; } .top-donate span { display:none; } }
