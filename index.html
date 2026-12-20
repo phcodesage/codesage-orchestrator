@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="CodeSage Orchestrator is a drop-in multi-agent setup for OpenAI Codex. A root agent plans, hands out bounded jobs, merges the results and checks them, so bigger coding tasks stay on track." />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="CodeSage Orchestrator — phcodesage" />
+    <meta property="og:description" content="CodeSage Orchestrator is a drop-in multi-agent setup for OpenAI Codex. A root agent plans, hands out bounded jobs, merges the results and checks them, so bigger coding tasks stay on track." />
+    <meta property="og:image" content="https://phcodesage.github.io/codesage-orchestrator/img/orchestrator-demo.gif" />
+    <meta property="og:url" content="https://phcodesage.github.io/codesage-orchestrator/" />
+    <link rel="canonical" href="https://phcodesage.github.io/codesage-orchestrator/" />
+    <link rel="icon" type="image/png" sizes="512x512" href="favicon.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon.png" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Nunito:wght@600;700;800&display=swap" />
+    <link rel="stylesheet" href="site.css" />
+    <title>CodeSage Orchestrator — Open-source project by Rechcel Toledo (phcodesage)</title>
+  </head>
+  <body data-analytics-project="codesage-orchestrator">
+    <div class="shell">
+      <header class="topbar"><a class="brand" href="https://phcodesage.github.io/"><img class="brand-avatar" src="img/brand-avatar.png" alt="" width="30" height="30" /> PHCODESAGE</a><a class="back" href="https://phcodesage.github.io/projects/">All projects</a></header>
+      <main>
+        <section class="hero">
+          <p class="eyebrow">Open source · AI agent tooling</p>
+          <h1>One planner, <em>five focused helpers.</em></h1>
+          <p class="lead">CodeSage Orchestrator is a drop-in multi-agent setup for OpenAI Codex. A root agent plans, hands out bounded jobs, merges the results and checks them, so bigger coding tasks stay on track.</p>
+          <div class="hero-actions"><a class="button" href="https://github.com/phcodesage/codesage-orchestrator" target="_blank" rel="noreferrer">View on GitHub <svg class="arrow-icon" data-direction="up-right" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10" /></svg></a></div>
+        </section>
+        <figure class="project-preview"><img src="img/orchestrator-demo.gif" alt="The orchestrator planning a task and handing parts to its helpers." width="960" height="540" loading="eager" /><figcaption>The orchestrator planning a task and handing parts to its helpers.</figcaption></figure><figure class="project-preview"><img src="img/orchestrator-models.gif" alt="Picking which models run the planner and the helpers." width="1280" height="720" loading="lazy" /><figcaption>Picking which models run the planner and the helpers.</figcaption></figure>
+        <section class="facts" aria-label="Project facts"><div class="fact"><div class="fact-label">Works with</div><div class="fact-value">OpenAI Codex, per project or globally</div></div><div class="fact"><div class="fact-label">Needs</div><div class="fact-value">Python 3.8 or newer</div></div><div class="fact"><div class="fact-label">Plans</div><div class="fact-value">Pro, Plus and Lite, or your own models</div></div></section>
+        <section class="content">
+          <aside><p class="eyebrow">The idea</p><h2>Let one strong agent lead, and give the rest small jobs they can finish.</h2></aside>
+          <div><div class="panel"><h2>The team</h2><ul><li><b>Scout</b> maps the code, read only.</li><li><b>Builder</b> writes the change, in one scope at a time.</li><li><b>Verifier</b> runs the tests and brings back evidence.</li><li><b>Scholar</b> checks outside facts, read only.</li><li><b>Critic</b> gives an independent review, read only.</li></ul></div><div class="panel"><h2>What makes it different</h2><ul><li>Three plans built from one source, so models and prompts never drift apart.</li><li>One installer for macOS, Linux and Windows, with a dry run and safe re-runs that keep your edits.</li><li>A <b>doctor</b> command that checks the setup and can repair it.</li><li>Custom helpers you can add from a Markdown file.</li><li>Token and cost reports, with side-by-side comparison of two runs.</li></ul></div><div class="panel"><h2>Install</h2><pre class="code"><code>git clone https://github.com/phcodesage/codesage-orchestrator.git
+cd codesage-orchestrator
+./setup.sh --target ../my-app --plan plus --yes</code></pre><p class="note">Partly adapted from an earlier open-source Codex orchestrator, credited in the repo’s NOTICE file.</p></div></div>
+        </section>
+        <section class="cta">
+          <h2>Need something like this for your business?</h2>
+          <p>I build web apps, tools and AI features for small businesses and startups, with a fixed price agreed before I start.</p>
+          <a class="button" href="https://phcodesage.github.io/#contact">Get a free quote</a>
+        </section>
+      </main>
+      <footer class="footer"><a href="https://phcodesage.github.io/">Rechcel Toledo · phcodesage</a> · <a href="https://phcodesage.github.io/projects/">All projects</a> · <a href="https://phcodesage.github.io/resume.html">Resume</a></footer>
+    </div>
+  </body>
+</html>
