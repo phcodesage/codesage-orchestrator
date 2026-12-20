@@ -315,3 +315,5 @@ a { color: var(--cyan); }
 .donate .button.donate-main { background:var(--teal); border-color:var(--teal); color:#fff; }
 .donate .button.donate-main:hover { background:var(--teal-dark); }
 @media (max-width:600px){ .donate { flex-direction:column; align-items:flex-start; padding:22px; } .top-donate span { display:none; } }
+.donate .button.secondary { background:transparent; border-color:var(--teal); color:var(--teal-dark); }
+.donate .button.secondary:hover { background:var(--teal-soft); color:var(--teal-dark); border-color:var(--teal-dark); }
